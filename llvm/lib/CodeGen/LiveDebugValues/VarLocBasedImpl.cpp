@@ -114,6 +114,7 @@
 
 #include "llvm/ADT/CoalescingBitVector.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
@@ -146,6 +147,7 @@
 #include "llvm/Target/TargetMachine.h"
 #include <cassert>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <optional>
@@ -434,12 +436,12 @@ private:
     /// The set of machine locations used to determine the variable's value, in
     /// conjunction with Expr. Initially populated with MI's debug operands,
     /// but may be transformed independently afterwards.
-    SmallVector<MachineLoc, 8> Locs;
+    SmallVector<MachineLoc, 1> Locs;
     /// Used to map the index of each location in Locs back to the index of its
     /// original debug operand in MI. Used when multiple location operands are
     /// coalesced and the original MI's operands need to be accessed while
     /// emitting a debug value.
-    SmallVector<unsigned, 8> OrigLocMap;
+    SmallVector<unsigned, 1> OrigLocMap;
 
     VarLoc(const MachineInstr &MI)
         : Var(MI.getDebugVariable(), MI.getDebugExpression(),
@@ -817,21 +819,69 @@ private:
   ///    virtually insert a VarLoc into a VarLocSet.
   /// 2) Given a LocIndex, look up the unique associated VarLoc.
   class VarLocMap {
-    /// Map a VarLoc to an index within the vector reserved for its location
-    /// within Loc2Vars.
-    std::map<VarLoc, LocIndices> Var2Indices;
+    struct VarLocPtrInfo {
+      // Must stay in sync with VarLoc::operator==.
+      static unsigned getHashValue(const VarLoc *VL) {
+        hash_code H = hash_combine(
+            static_cast<unsigned>(VL->EVKind),
+            DenseMapInfo<DebugVariable>::getHashValue(VL->Var), VL->Expr,
+            VL->Locs.size());
+        for (const VarLoc::MachineLoc &ML : VL->Locs) {
+          unsigned Kind = static_cast<unsigned>(ML.Kind);
+          switch (ML.Kind) {
+          case VarLoc::MachineLocKind::SpillLocKind:
+            H = hash_combine(H, Kind, ML.Value.SpillLocation.SpillBase,
+                             ML.Value.SpillLocation.SpillOffset.getFixed(),
+                             ML.Value.SpillLocation.SpillOffset.getScalable());
+            break;
+          case VarLoc::MachineLocKind::WasmLocKind:
+            H = hash_combine(H, Kind, ML.Value.WasmLocation.Index,
+                             ML.Value.WasmLocation.Offset);
+            break;
+          case VarLoc::MachineLocKind::GlobalAddrKind:
+            H = hash_combine(H, Kind, ML.Value.GlobalAddress.GV,
+                             ML.Value.GlobalAddress.Offset);
+            break;
+          case VarLoc::MachineLocKind::RegisterKind:
+          case VarLoc::MachineLocKind::ImmediateKind:
+            H = hash_combine(H, Kind, ML.Value.Hash);
+            break;
+          default:
+            llvm_unreachable("Invalid kind");
+          }
+        }
+        return static_cast<unsigned>(H);
+      }
+      static bool isEqual(const VarLoc *LHS, const VarLoc *RHS) {
+        return LHS == RHS || *LHS == *RHS;
+      }
+    };
 
-    /// Map a location to a vector which holds VarLocs which live in that
-    /// location.
-    SmallDenseMap<LocIndex::u32_location_t, std::vector<VarLoc>> Loc2Vars;
+    /// Stable storage of unique VarLocs, indexed by kUniversalLocation index.
+    std::deque<VarLoc> VarLocs;
+
+    /// Parallel array of all LocIndices for each unique VarLoc.
+    std::vector<LocIndices> AllIndices;
+
+    /// Deduplicate VarLocs to their kUniversalLocation index.
+    DenseMap<const VarLoc *, LocIndex::u32_index_t, VarLocPtrInfo> Var2UnivIdx;
+
+    /// Map a non-universal location to a vector of kUniversalLocation indices.
+    SmallDenseMap<LocIndex::u32_location_t, std::vector<LocIndex::u32_index_t>>
+        Loc2UnivIdx;
 
   public:
     /// Retrieve LocIndices for \p VL.
     LocIndices insert(const VarLoc &VL) {
-      LocIndices &Indices = Var2Indices[VL];
-      // If Indices is not empty, VL is already in the map.
-      if (!Indices.empty())
-        return Indices;
+      auto It = Var2UnivIdx.find(&VL);
+      if (It != Var2UnivIdx.end())
+        return AllIndices[It->second];
+
+      LocIndex::u32_index_t UnivIdx =
+          static_cast<LocIndex::u32_index_t>(VarLocs.size());
+      VarLocs.push_back(VL);
+      Var2UnivIdx.insert({&VarLocs.back(), UnivIdx});
+
       SmallVector<LocIndex::u32_location_t, 4> Locations;
       // LocIndices are determined by EVKind and MLs; each Register has a
       // unique location, while all SpillLocs use a single bucket, and any EV
@@ -854,27 +904,34 @@ private:
         LocIndex::u32_location_t Loc = LocIndex::kEntryValueBackupLocation;
         Locations.push_back(Loc);
       }
-      Locations.push_back(LocIndex::kUniversalLocation);
+
+      AllIndices.emplace_back();
+      LocIndices &Indices = AllIndices.back();
       for (LocIndex::u32_location_t Location : Locations) {
-        auto &Vars = Loc2Vars[Location];
+        auto &UnivIds = Loc2UnivIdx[Location];
         Indices.push_back(
-            {Location, static_cast<LocIndex::u32_index_t>(Vars.size())});
-        Vars.push_back(VL);
+            {Location, static_cast<LocIndex::u32_index_t>(UnivIds.size())});
+        UnivIds.push_back(UnivIdx);
       }
+      Indices.push_back({LocIndex::kUniversalLocation, UnivIdx});
       return Indices;
     }
 
-    LocIndices getAllIndices(const VarLoc &VL) const {
-      auto IndIt = Var2Indices.find(VL);
-      assert(IndIt != Var2Indices.end() && "VarLoc not tracked");
-      return IndIt->second;
+    LocIndex::u32_index_t getUniversalIdx(LocIndex ID) const {
+      if (ID.Location == LocIndex::kUniversalLocation)
+        return ID.Index;
+      auto LocIt = Loc2UnivIdx.find(ID.Location);
+      assert(LocIt != Loc2UnivIdx.end() && "Location not tracked");
+      return LocIt->second[ID.Index];
+    }
+
+    const LocIndices &getAllIndices(LocIndex ID) const {
+      return AllIndices[getUniversalIdx(ID)];
     }
 
     /// Retrieve the unique VarLoc associated with \p ID.
     const VarLoc &operator[](LocIndex ID) const {
-      auto LocIt = Loc2Vars.find(ID.Location);
-      assert(LocIt != Loc2Vars.end() && "Location not tracked");
-      return LocIt->second[ID.Index];
+      return VarLocs[getUniversalIdx(ID)];
     }
   };
 
@@ -957,7 +1014,7 @@ private:
                LocIndex::u32_location_t Location);
 
     /// Insert a new range into the set.
-    void insert(LocIndices VarLocIDs, const VarLoc &VL);
+    void insert(const LocIndices &VarLocIDs, const VarLoc &VL);
 
     /// Insert a set of ranges.
     void insertFromLocSet(const VarLocSet &ToLoad, const VarLocMap &Map);
@@ -1187,10 +1244,11 @@ void VarLocBasedLDV::OpenRangesSet::erase(const VarLocsInRange &KillSet,
                                           LocIndex::u32_location_t Location) {
   VarLocSet RemoveSet(Alloc);
   for (LocIndex::u32_index_t ID : KillSet) {
-    const VarLoc &VL = VarLocIDs[LocIndex(Location, ID)];
+    LocIndex Idx(Location, ID);
+    const VarLoc &VL = VarLocIDs[Idx];
     auto *EraseFrom = VL.isEntryBackupLoc() ? &EntryValuesBackupVars : &Vars;
     EraseFrom->erase(VL.Var);
-    LocIndices VLI = VarLocIDs.getAllIndices(VL);
+    const LocIndices &VLI = VarLocIDs.getAllIndices(Idx);
     for (LocIndex ID : VLI)
       RemoveSet.set(ID.getAsRawInteger());
   }
@@ -1199,18 +1257,19 @@ void VarLocBasedLDV::OpenRangesSet::erase(const VarLocsInRange &KillSet,
 
 void VarLocBasedLDV::OpenRangesSet::insertFromLocSet(const VarLocSet &ToLoad,
                                                      const VarLocMap &Map) {
-  VarLocsInRange UniqueVarLocIDs;
-  Register UniversalLoc = LocIndex::kUniversalLocation;
-  collectIDsForRegs(UniqueVarLocIDs, UniversalLoc, ToLoad, Map);
-  for (uint64_t ID : UniqueVarLocIDs) {
-    LocIndex Idx = LocIndex::fromRawInteger(ID);
-    const VarLoc &VarL = Map[Idx];
-    const LocIndices Indices = Map.getAllIndices(VarL);
-    insert(Indices, VarL);
+  if (ToLoad.empty())
+    return;
+  uint64_t FirstIndex = LocIndex::rawIndexForReg(LocIndex::kUniversalLocation);
+  uint64_t FirstInvalidIndex =
+      LocIndex::rawIndexForReg(LocIndex::kUniversalLocation + 1);
+  for (auto It = ToLoad.find(FirstIndex), End = ToLoad.end();
+       It != End && *It < FirstInvalidIndex; ++It) {
+    LocIndex Idx = LocIndex::fromRawInteger(*It);
+    insert(Map.getAllIndices(Idx), Map[Idx]);
   }
 }
 
-void VarLocBasedLDV::OpenRangesSet::insert(LocIndices VarLocIDs,
+void VarLocBasedLDV::OpenRangesSet::insert(const LocIndices &VarLocIDs,
                                            const VarLoc &VL) {
   auto *InsertInto = VL.isEntryBackupLoc() ? &EntryValuesBackupVars : &Vars;
   for (LocIndex ID : VarLocIDs)
@@ -1253,13 +1312,7 @@ void VarLocBasedLDV::collectIDsForRegs(VarLocsInRange &Collected,
     // Iterate through that half-open interval and collect all the set IDs.
     for (; It != End && *It < FirstInvalidIndex; ++It) {
       LocIndex ItIdx = LocIndex::fromRawInteger(*It);
-      const VarLoc &VL = VarLocIDs[ItIdx];
-      LocIndices LI = VarLocIDs.getAllIndices(VL);
-      // For now, the back index is always the universal location index.
-      assert(LI.back().Location == LocIndex::kUniversalLocation &&
-             "Unexpected order of LocIndices for VarLoc; was it inserted into "
-             "the VarLocMap correctly?");
-      Collected.insert(LI.back().Index);
+      Collected.insert(VarLocIDs.getUniversalIdx(ItIdx));
     }
 
     if (It == End)
