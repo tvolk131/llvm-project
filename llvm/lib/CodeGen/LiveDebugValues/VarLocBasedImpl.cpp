@@ -2288,8 +2288,8 @@ bool VarLocBasedLDV::ExtendRanges(MachineFunction &MF,
   // instructions without locations, or with line 0 locations.
   SmallPtrSet<const MachineBasicBlock *, 16> ArtificialBlocks;
 
-  DenseMap<unsigned int, MachineBasicBlock *> OrderToBB;
-  DenseMap<MachineBasicBlock *, unsigned int> BBToOrder;
+  SmallVector<MachineBasicBlock *, 16> OrderToBB;
+  SmallVector<unsigned int, 16> BBToOrder(MF.getNumBlockIDs(), 0);
   std::priority_queue<unsigned int, std::vector<unsigned int>,
                       std::greater<unsigned int>>
       Worklist;
@@ -2297,60 +2297,56 @@ bool VarLocBasedLDV::ExtendRanges(MachineFunction &MF,
                       std::greater<unsigned int>>
       Pending;
 
-  // Set of register defines that are seen when traversing the entry block
-  // looking for debug entry value candidates.
-  DefinedRegsSet DefinedRegs;
-
-  // Only in the case of entry MBB collect DBG_VALUEs representing
-  // function parameters in order to generate debug entry values for them.
-  MachineBasicBlock &First_MBB = *(MF.begin());
-  for (auto &MI : First_MBB) {
-    collectRegDefs(MI, DefinedRegs, TRI);
-    if (MI.isDebugValue())
-      recordEntryValue(MI, DefinedRegs, OpenRanges, VarLocIDs);
-  }
-
-  // Initialize per-block structures and scan for fragment overlaps.
-  for (auto &MBB : MF)
-    for (auto &MI : MBB)
-      if (MI.isDebugValue())
-        accumulateFragmentMap(MI, SeenFragments, OverlapFragments);
-
-  auto hasNonArtificialLocation = [](const MachineInstr &MI) -> bool {
-    if (const DebugLoc &DL = MI.getDebugLoc())
-      return DL.getLine() != 0;
-    return false;
-  };
-  for (auto &MBB : MF)
-    if (none_of(MBB.instrs(), hasNonArtificialLocation))
-      ArtificialBlocks.insert(&MBB);
-
-  LLVM_DEBUG(printVarLocInMBB(MF, OutLocs, VarLocIDs,
-                              "OutLocs after initialization", dbgs()));
-
   ReversePostOrderTraversal<MachineFunction *> RPOT(&MF);
   unsigned int RPONumber = 0;
   for (MachineBasicBlock *MBB : RPOT) {
-    OrderToBB[RPONumber] = MBB;
-    BBToOrder[MBB] = RPONumber;
+    OrderToBB.push_back(MBB);
+    BBToOrder[MBB->getNumber()] = RPONumber;
     Worklist.push(RPONumber);
     ++RPONumber;
   }
 
-  if (RPONumber > InputBBLimit) {
-    unsigned NumInputDbgValues = 0;
-    for (auto &MBB : MF)
-      for (auto &MI : MBB)
-        if (MI.isDebugValue())
-          ++NumInputDbgValues;
-    if (NumInputDbgValues > InputDbgValLimit) {
-      LLVM_DEBUG(dbgs() << "Disabling VarLocBasedLDV: " << MF.getName()
-                        << " has " << RPONumber << " basic blocks and "
-                        << NumInputDbgValues
-                        << " input DBG_VALUEs, exceeding limits.\n");
-      return false;
+  // Initialize per-block structures and scan for fragment overlaps and
+  // artificial blocks in a single pass.
+  unsigned NumInputDbgValues = 0;
+  bool CheckDbgValLimit = RPONumber > InputBBLimit;
+  for (auto &MBB : MF) {
+    bool HasNonArtificialLoc = false;
+    for (auto &MI : MBB.instrs()) {
+      if (!MI.isInsideBundle() && MI.isDebugValue()) {
+        if (CheckDbgValLimit && ++NumInputDbgValues > InputDbgValLimit) {
+          LLVM_DEBUG(dbgs() << "Disabling VarLocBasedLDV: " << MF.getName()
+                            << " has " << RPONumber << " basic blocks and >"
+                            << InputDbgValLimit
+                            << " input DBG_VALUEs, exceeding limits.\n");
+          return false;
+        }
+        accumulateFragmentMap(MI, SeenFragments, OverlapFragments);
+      }
+      if (!HasNonArtificialLoc) {
+        if (const DebugLoc &DL = MI.getDebugLoc())
+          if (DL.getLine() != 0)
+            HasNonArtificialLoc = true;
+      }
+    }
+    if (!HasNonArtificialLoc)
+      ArtificialBlocks.insert(&MBB);
+  }
+
+  // Only in the case of entry MBB collect DBG_VALUEs representing
+  // function parameters in order to generate debug entry values for them.
+  if (ShouldEmitDebugEntryValues) {
+    DefinedRegsSet DefinedRegs;
+    MachineBasicBlock &First_MBB = *(MF.begin());
+    for (auto &MI : First_MBB) {
+      collectRegDefs(MI, DefinedRegs, TRI);
+      if (MI.isDebugValue())
+        recordEntryValue(MI, DefinedRegs, OpenRanges, VarLocIDs);
     }
   }
+
+  LLVM_DEBUG(printVarLocInMBB(MF, OutLocs, VarLocIDs,
+                              "OutLocs after initialization", dbgs()));
 
   // This is a standard "union of predecessor outs" dataflow problem.
   // To solve it, we perform join() and process() using the two worklist method
@@ -2383,6 +2379,13 @@ bool VarLocBasedLDV::ExtendRanges(MachineFunction &MF,
         // bundles correctly; this keeps DBG_VALUE placement valid on
         // packet-based targets.
         for (auto I = MBB->instr_begin(), E = MBB->instr_end(); I != E;) {
+          if (!I->isBundled() && !I->isBundle()) {
+            if (!I->isTerminator())
+              process(*I, OpenRanges, VarLocIDs, Transfers, EntryValTransfers,
+                      RegSetInstrs);
+            ++I;
+            continue;
+          }
           auto BStart = llvm::getBundleStart(I);
           auto BEnd = llvm::getBundleEnd(I);
           bool PacketHasTerminator = false;
@@ -2419,7 +2422,7 @@ bool VarLocBasedLDV::ExtendRanges(MachineFunction &MF,
           OLChanged = false;
           for (auto *s : MBB->successors())
             if (OnPending.insert(s).second) {
-              Pending.push(BBToOrder[s]);
+              Pending.push(BBToOrder[s->getNumber()]);
             }
         }
       }
