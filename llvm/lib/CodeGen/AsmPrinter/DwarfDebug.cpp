@@ -1292,6 +1292,16 @@ void DwarfDebug::beginModule(Module *M) {
   assert(NumDebugCUs > 0 && "Asm unexpectedly initialized");
   SingleCU = NumDebugCUs == 1;
 
+  // Check llvm.dbg.cu directly because M->debug_compile_units() skips NoDebug
+  // compile units.
+  ModuleHasNoDebugCU = false;
+  if (const NamedMDNode *CUs = M->getNamedMetadata("llvm.dbg.cu")) {
+    ModuleHasNoDebugCU = any_of(CUs->operands(), [](const MDNode *N) {
+      auto *CU = dyn_cast_or_null<DICompileUnit>(N);
+      return CU && CU->getEmissionKind() == DICompileUnit::NoDebug;
+    });
+  }
+
   // Create the symbol that designates the start of the unit's contribution
   // to the string offsets table. In a split DWARF scenario, only the skeleton
   // unit has the DW_AT_str_offsets_base attribute (and hence needs the symbol).
@@ -2567,6 +2577,20 @@ DwarfDebug::emitInitialLocDirective(const MachineFunction &MF, unsigned CUID) {
 void DwarfDebug::computeKeyInstructions(const MachineFunction *MF) {
   // New function - reset KeyInstructions.
   KeyInstructions.clear();
+
+  // Skip scanning when neither the function nor any inlined scope uses Key
+  // Instructions. LexicalScopes omits abstract scopes for functions inlined
+  // from NoDebug compile units, so fall back to the full scan if the module
+  // contains any NoDebug CU.
+  if (!ModuleHasNoDebugCU) {
+    const DISubprogram *SP = MF->getFunction().getSubprogram();
+    if (!SP->getKeyInstructionsEnabled() &&
+        none_of(LScopes.getAbstractScopesList(), [](const LexicalScope *S) {
+          return cast<DISubprogram>(S->getScopeNode())
+              ->getKeyInstructionsEnabled();
+        }))
+      return;
+  }
 
   // The current candidate is_stmt instructions for each source atom.
   // Map {(InlinedAt, Group): (Rank, Instructions)}.

@@ -470,6 +470,11 @@ private:
   /// functionality for a source atom.
   SmallDenseSet<const MachineInstr *> KeyInstructions;
 
+  /// True if the module contains any NoDebug compile unit. LexicalScopes omits
+  /// abstract scopes for functions inlined from NoDebug CUs, so
+  /// computeKeyInstructions cannot rely solely on LScopes when this is set.
+  bool ModuleHasNoDebugCU = false;
+
   /// Force the use of DW_AT_ranges even for single-entry range lists.
   MinimizeAddrInV5 MinimizeAddr = MinimizeAddrInV5::Disabled;
 
