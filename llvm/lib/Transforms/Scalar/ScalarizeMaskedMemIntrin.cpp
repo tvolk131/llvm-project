@@ -70,10 +70,7 @@ public:
 
 } // end anonymous namespace
 
-static bool optimizeBlock(BasicBlock &BB, bool &ModifiedDT,
-                          const TargetTransformInfo &TTI, const DataLayout &DL,
-                          bool HasBranchDivergence, DomTreeUpdater *DTU);
-static bool optimizeCallInst(CallInst *CI, bool &ModifiedDT,
+static bool optimizeCallInst(IntrinsicInst *CI, bool &ModifiedDT,
                              const TargetTransformInfo &TTI,
                              const DataLayout &DL, bool HasBranchDivergence,
                              DomTreeUpdater *DTU);
@@ -1165,22 +1162,64 @@ static void scalarizeMaskedVectorHistogram(const DataLayout &DL, CallInst *CI,
   ModifiedDT = true;
 }
 
+// Keep in sync with the switch in optimizeCallInst.
+static bool isMaskedMemIntrinsic(Intrinsic::ID ID) {
+  switch (ID) {
+  case Intrinsic::experimental_vector_histogram_add:
+  case Intrinsic::experimental_vector_histogram_uadd_sat:
+  case Intrinsic::experimental_vector_histogram_umin:
+  case Intrinsic::experimental_vector_histogram_umax:
+  case Intrinsic::masked_load:
+  case Intrinsic::masked_store:
+  case Intrinsic::masked_gather:
+  case Intrinsic::masked_scatter:
+  case Intrinsic::masked_expandload:
+  case Intrinsic::masked_compressstore:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static bool hasScalableVectorType(const IntrinsicInst *II) {
+  if (isa<ScalableVectorType>(II->getType()))
+    return true;
+  return any_of(II->args(), [](const Value *V) {
+    return isa<ScalableVectorType>(V->getType());
+  });
+}
+
 static bool runImpl(Function &F, const TargetTransformInfo &TTI,
                     DominatorTree *DT) {
+  // Lazily initialize HasBranchDivergence and DTU on the first masked memory
+  // intrinsic so functions without any avoid TTI queries and DTU setup.
   std::optional<DomTreeUpdater> DTU;
-  if (DT)
-    DTU.emplace(DT, DomTreeUpdater::UpdateStrategy::Lazy);
+  std::optional<bool> HasBranchDivergence;
+  auto &DL = F.getDataLayout();
 
   bool EverMadeChange = false;
   bool MadeChange = true;
-  auto &DL = F.getDataLayout();
-  bool HasBranchDivergence = TTI.hasBranchDivergence(&F);
   while (MadeChange) {
     MadeChange = false;
     for (BasicBlock &BB : llvm::make_early_inc_range(F)) {
       bool ModifiedDTOnIteration = false;
-      MadeChange |= optimizeBlock(BB, ModifiedDTOnIteration, TTI, DL,
-                                  HasBranchDivergence, DTU ? &*DTU : nullptr);
+      BasicBlock::iterator CurInstIterator = BB.begin();
+      while (CurInstIterator != BB.end()) {
+        if (auto *II = dyn_cast<IntrinsicInst>(&*CurInstIterator++)) {
+          if (isMaskedMemIntrinsic(II->getIntrinsicID())) {
+            if (!HasBranchDivergence) {
+              HasBranchDivergence = TTI.hasBranchDivergence(&F);
+              if (DT)
+                DTU.emplace(DT, DomTreeUpdater::UpdateStrategy::Lazy);
+            }
+            MadeChange |= optimizeCallInst(II, ModifiedDTOnIteration, TTI, DL,
+                                           *HasBranchDivergence,
+                                           DTU ? &*DTU : nullptr);
+          }
+        }
+        if (ModifiedDTOnIteration)
+          break;
+      }
 
       // Restart BB iteration if the dominator tree of the Function was changed
       if (ModifiedDTOnIteration)
@@ -1212,106 +1251,81 @@ ScalarizeMaskedMemIntrinPass::run(Function &F, FunctionAnalysisManager &AM) {
   return PA;
 }
 
-static bool optimizeBlock(BasicBlock &BB, bool &ModifiedDT,
-                          const TargetTransformInfo &TTI, const DataLayout &DL,
-                          bool HasBranchDivergence, DomTreeUpdater *DTU) {
-  bool MadeChange = false;
-
-  BasicBlock::iterator CurInstIterator = BB.begin();
-  while (CurInstIterator != BB.end()) {
-    if (CallInst *CI = dyn_cast<CallInst>(&*CurInstIterator++))
-      MadeChange |=
-          optimizeCallInst(CI, ModifiedDT, TTI, DL, HasBranchDivergence, DTU);
-    if (ModifiedDT)
-      return true;
-  }
-
-  return MadeChange;
-}
-
-static bool optimizeCallInst(CallInst *CI, bool &ModifiedDT,
+static bool optimizeCallInst(IntrinsicInst *CI, bool &ModifiedDT,
                              const TargetTransformInfo &TTI,
                              const DataLayout &DL, bool HasBranchDivergence,
                              DomTreeUpdater *DTU) {
-  IntrinsicInst *II = dyn_cast<IntrinsicInst>(CI);
-  if (II) {
-    // The scalarization code below does not work for scalable vectors.
-    if (isa<ScalableVectorType>(II->getType()) ||
-        any_of(II->args(),
-               [](Value *V) { return isa<ScalableVectorType>(V->getType()); }))
+  Intrinsic::ID ID = CI->getIntrinsicID();
+  assert(isMaskedMemIntrinsic(ID) && "Expected masked memory intrinsic");
+  // The scalarization code below does not work for scalable vectors.
+  if (hasScalableVectorType(CI))
+    return false;
+  switch (ID) {
+  default:
+    llvm_unreachable("Unhandled masked memory intrinsic");
+  case Intrinsic::experimental_vector_histogram_add:
+  case Intrinsic::experimental_vector_histogram_uadd_sat:
+  case Intrinsic::experimental_vector_histogram_umin:
+  case Intrinsic::experimental_vector_histogram_umax:
+    if (TTI.isLegalMaskedVectorHistogram(CI->getArgOperand(0)->getType(),
+                                         CI->getArgOperand(1)->getType()))
       return false;
-    switch (II->getIntrinsicID()) {
-    default:
-      break;
-    case Intrinsic::experimental_vector_histogram_add:
-    case Intrinsic::experimental_vector_histogram_uadd_sat:
-    case Intrinsic::experimental_vector_histogram_umin:
-    case Intrinsic::experimental_vector_histogram_umax:
-      if (TTI.isLegalMaskedVectorHistogram(CI->getArgOperand(0)->getType(),
-                                           CI->getArgOperand(1)->getType()))
-        return false;
-      scalarizeMaskedVectorHistogram(DL, CI, DTU, ModifiedDT);
-      return true;
-    case Intrinsic::masked_load:
-      // Scalarize unsupported vector masked load
-      if (TTI.isLegalMaskedLoad(
-              CI->getType(), CI->getParamAlign(0).valueOrOne(),
-              cast<PointerType>(CI->getArgOperand(0)->getType())
-                  ->getAddressSpace(),
-              isConstantIntVector(CI->getArgOperand(1))
-                  ? TTI::MaskKind::ConstantMask
-                  : TTI::MaskKind::VariableOrConstantMask))
-        return false;
-      scalarizeMaskedLoad(DL, HasBranchDivergence, CI, DTU, ModifiedDT);
-      return true;
-    case Intrinsic::masked_store:
-      if (TTI.isLegalMaskedStore(
-              CI->getArgOperand(0)->getType(),
-              CI->getParamAlign(1).valueOrOne(),
-              cast<PointerType>(CI->getArgOperand(1)->getType())
-                  ->getAddressSpace(),
-              isConstantIntVector(CI->getArgOperand(2))
-                  ? TTI::MaskKind::ConstantMask
-                  : TTI::MaskKind::VariableOrConstantMask))
-        return false;
-      scalarizeMaskedStore(DL, HasBranchDivergence, CI, DTU, ModifiedDT);
-      return true;
-    case Intrinsic::masked_gather: {
-      Align Alignment = CI->getParamAlign(0).valueOrOne();
-      Type *LoadTy = CI->getType();
-      if (TTI.isLegalMaskedGather(LoadTy, Alignment) &&
-          !TTI.forceScalarizeMaskedGather(cast<VectorType>(LoadTy), Alignment))
-        return false;
-      scalarizeMaskedGather(DL, HasBranchDivergence, CI, DTU, ModifiedDT);
-      return true;
-    }
-    case Intrinsic::masked_scatter: {
-      Align Alignment = CI->getParamAlign(1).valueOrOne();
-      Type *StoreTy = CI->getArgOperand(0)->getType();
-      if (TTI.isLegalMaskedScatter(StoreTy, Alignment) &&
-          !TTI.forceScalarizeMaskedScatter(cast<VectorType>(StoreTy),
-                                           Alignment))
-        return false;
-      scalarizeMaskedScatter(DL, HasBranchDivergence, CI, DTU, ModifiedDT);
-      return true;
-    }
-    case Intrinsic::masked_expandload:
-      if (TTI.isLegalMaskedExpandLoad(
-              CI->getType(),
-              CI->getAttributes().getParamAttrs(0).getAlignment().valueOrOne()))
-        return false;
-      scalarizeMaskedExpandLoad(DL, HasBranchDivergence, CI, DTU, ModifiedDT);
-      return true;
-    case Intrinsic::masked_compressstore:
-      if (TTI.isLegalMaskedCompressStore(
-              CI->getArgOperand(0)->getType(),
-              CI->getAttributes().getParamAttrs(1).getAlignment().valueOrOne()))
-        return false;
-      scalarizeMaskedCompressStore(DL, HasBranchDivergence, CI, DTU,
-                                   ModifiedDT);
-      return true;
-    }
+    scalarizeMaskedVectorHistogram(DL, CI, DTU, ModifiedDT);
+    return true;
+  case Intrinsic::masked_load:
+    // Scalarize unsupported vector masked load
+    if (TTI.isLegalMaskedLoad(
+            CI->getType(), CI->getParamAlign(0).valueOrOne(),
+            cast<PointerType>(CI->getArgOperand(0)->getType())
+                ->getAddressSpace(),
+            isConstantIntVector(CI->getArgOperand(1))
+                ? TTI::MaskKind::ConstantMask
+                : TTI::MaskKind::VariableOrConstantMask))
+      return false;
+    scalarizeMaskedLoad(DL, HasBranchDivergence, CI, DTU, ModifiedDT);
+    return true;
+  case Intrinsic::masked_store:
+    if (TTI.isLegalMaskedStore(
+            CI->getArgOperand(0)->getType(), CI->getParamAlign(1).valueOrOne(),
+            cast<PointerType>(CI->getArgOperand(1)->getType())
+                ->getAddressSpace(),
+            isConstantIntVector(CI->getArgOperand(2))
+                ? TTI::MaskKind::ConstantMask
+                : TTI::MaskKind::VariableOrConstantMask))
+      return false;
+    scalarizeMaskedStore(DL, HasBranchDivergence, CI, DTU, ModifiedDT);
+    return true;
+  case Intrinsic::masked_gather: {
+    Align Alignment = CI->getParamAlign(0).valueOrOne();
+    Type *LoadTy = CI->getType();
+    if (TTI.isLegalMaskedGather(LoadTy, Alignment) &&
+        !TTI.forceScalarizeMaskedGather(cast<VectorType>(LoadTy), Alignment))
+      return false;
+    scalarizeMaskedGather(DL, HasBranchDivergence, CI, DTU, ModifiedDT);
+    return true;
   }
-
-  return false;
+  case Intrinsic::masked_scatter: {
+    Align Alignment = CI->getParamAlign(1).valueOrOne();
+    Type *StoreTy = CI->getArgOperand(0)->getType();
+    if (TTI.isLegalMaskedScatter(StoreTy, Alignment) &&
+        !TTI.forceScalarizeMaskedScatter(cast<VectorType>(StoreTy), Alignment))
+      return false;
+    scalarizeMaskedScatter(DL, HasBranchDivergence, CI, DTU, ModifiedDT);
+    return true;
+  }
+  case Intrinsic::masked_expandload:
+    if (TTI.isLegalMaskedExpandLoad(
+            CI->getType(),
+            CI->getAttributes().getParamAttrs(0).getAlignment().valueOrOne()))
+      return false;
+    scalarizeMaskedExpandLoad(DL, HasBranchDivergence, CI, DTU, ModifiedDT);
+    return true;
+  case Intrinsic::masked_compressstore:
+    if (TTI.isLegalMaskedCompressStore(
+            CI->getArgOperand(0)->getType(),
+            CI->getAttributes().getParamAttrs(1).getAlignment().valueOrOne()))
+      return false;
+    scalarizeMaskedCompressStore(DL, HasBranchDivergence, CI, DTU, ModifiedDT);
+    return true;
+  }
 }
