@@ -3166,9 +3166,24 @@ bool AArch64LoadStoreOpt::tryToReplaceUMOVStore(
 
 bool AArch64LoadStoreOpt::optimizeBlock(MachineBasicBlock &MBB,
                                         bool EnableNarrowZeroStOpt) {
+  if (MBB.empty())
+    return false;
+
   AArch64FunctionInfo &AFI = *MBB.getParent()->getInfo<AArch64FunctionInfo>();
 
   bool Modified = false;
+  // Track which later passes can possibly match during Pass 1 so unused scans
+  // (and DefinedInBB liveness setup in Pass 3) can be skipped. None of passes
+  // 1-5 create MOVKWi, UMOV, or register-offset (*roX) loads; passes 2 and 3
+  // conservatively re-enable subsequent passes when they modify the block.
+  bool SeenStore = false;
+  unsigned NumZeroStores = 0;
+  unsigned NumPairable = 0;
+  bool HasMergeableUpdate = false;
+  bool HasMergeableIndex = false;
+  bool HasMovK = false;
+  bool HasUMOV = false;
+
   // Six transformations to do here:
   // 1) Find loads that directly read from stores and promote them by
   //    replacing with mov instructions. If the store is wider than the load,
@@ -3181,10 +3196,31 @@ bool AArch64LoadStoreOpt::optimizeBlock(MachineBasicBlock &MBB,
   //        lsr w2, w1, #16
   for (MachineBasicBlock::iterator MBBI = MBB.begin(), E = MBB.end();
        MBBI != E;) {
-    if (isPromotableLoadFromStore(*MBBI) && tryToPromoteLoadFromStore(MBBI))
+    if (SeenStore && isPromotableLoadFromStore(*MBBI) &&
+        tryToPromoteLoadFromStore(MBBI)) {
       Modified = true;
-    else
-      ++MBBI;
+      continue;
+    }
+    MachineInstr &MI = *MBBI;
+    unsigned Opc = MI.getOpcode();
+    if (Opc == AArch64::MOVKWi)
+      HasMovK = true;
+    else if (getUMOVSubRegIdx(Opc))
+      HasUMOV = true;
+    else if (MI.mayLoadOrStore()) {
+      SeenStore |= MI.mayStore();
+      if (EnableNarrowZeroStOpt && NumZeroStores < 2 &&
+          isPromotableZeroStoreInst(MI))
+        ++NumZeroStores;
+      if (NumPairable < 2 && TII->isPairableLdStInst(MI))
+        ++NumPairable;
+      if (!HasMergeableUpdate && isMergeableLdStUpdate(MI, AFI))
+        HasMergeableUpdate = true;
+      int Scale;
+      if (!HasMergeableIndex && isMergeableIndexLdSt(MI, Scale))
+        HasMergeableIndex = true;
+    }
+    ++MBBI;
   }
   // 2) Merge adjacent zero stores into a wider store.
   //      e.g.,
@@ -3197,14 +3233,21 @@ bool AArch64LoadStoreOpt::optimizeBlock(MachineBasicBlock &MBB,
   //        str wzr, [x0, #4]
   //        ; becomes
   //        str xzr, [x0]
-  if (EnableNarrowZeroStOpt)
+  if (EnableNarrowZeroStOpt && NumZeroStores >= 2) {
+    bool ModifiedZeroSt = false;
     for (MachineBasicBlock::iterator MBBI = MBB.begin(), E = MBB.end();
          MBBI != E;) {
       if (isPromotableZeroStoreInst(*MBBI) && tryToMergeZeroStInst(MBBI))
-        Modified = true;
+        ModifiedZeroSt = true;
       else
         ++MBBI;
     }
+    if (ModifiedZeroSt) {
+      Modified = true;
+      NumPairable = 2;
+      HasMergeableUpdate = true;
+    }
+  }
   // 3) Find loads and stores that can be merged into a single load or store
   //    pair instruction.
   //    When compiling for SVE 128, also try to combine SVE fill/spill
@@ -3219,21 +3262,29 @@ bool AArch64LoadStoreOpt::optimizeBlock(MachineBasicBlock &MBB,
   //        ldr z1, [x2, #1, mul vl]
   //        ; becomes
   //        ldp q0, q1, [x2]
+  if (NumPairable >= 2) {
+    // DefinedInBB is only used for renaming during pairing (WZR in pass 2 is
+    // reserved and never renamable).
+    if (MBB.getParent()->getRegInfo().tracksLiveness()) {
+      DefinedInBB.clear();
+      DefinedInBB.addLiveIns(MBB);
+    }
 
-  if (MBB.getParent()->getRegInfo().tracksLiveness()) {
-    DefinedInBB.clear();
-    DefinedInBB.addLiveIns(MBB);
-  }
-
-  for (MachineBasicBlock::iterator MBBI = MBB.begin(), E = MBB.end();
-       MBBI != E;) {
-    // Track currently live registers up to this point, to help with
-    // searching for a rename register on demand.
-    updateDefinedRegisters(*MBBI, DefinedInBB, TRI);
-    if (TII->isPairableLdStInst(*MBBI) && tryToPairLdStInst(MBBI))
+    bool ModifiedPair = false;
+    for (MachineBasicBlock::iterator MBBI = MBB.begin(), E = MBB.end();
+         MBBI != E;) {
+      // Track currently live registers up to this point, to help with
+      // searching for a rename register on demand.
+      updateDefinedRegisters(*MBBI, DefinedInBB, TRI);
+      if (TII->isPairableLdStInst(*MBBI) && tryToPairLdStInst(MBBI))
+        ModifiedPair = true;
+      else
+        ++MBBI;
+    }
+    if (ModifiedPair) {
       Modified = true;
-    else
-      ++MBBI;
+      HasMergeableUpdate = true;
+    }
   }
   // 4) Find base register updates that can be merged into the load or store
   //    as a base-reg writeback.
@@ -3242,12 +3293,14 @@ bool AArch64LoadStoreOpt::optimizeBlock(MachineBasicBlock &MBB,
   //        add x2, x2, #4
   //        ; becomes
   //        ldr x0, [x2], #4
-  for (MachineBasicBlock::iterator MBBI = MBB.begin(), E = MBB.end();
-       MBBI != E;) {
-    if (isMergeableLdStUpdate(*MBBI, AFI) && tryToMergeLdStUpdate(MBBI))
-      Modified = true;
-    else
-      ++MBBI;
+  if (HasMergeableUpdate) {
+    for (MachineBasicBlock::iterator MBBI = MBB.begin(), E = MBB.end();
+         MBBI != E;) {
+      if (isMergeableLdStUpdate(*MBBI, AFI) && tryToMergeLdStUpdate(MBBI))
+        Modified = true;
+      else
+        ++MBBI;
+    }
   }
 
   // 5) Find a register assigned with a const value that can be combined with
@@ -3257,13 +3310,16 @@ bool AArch64LoadStoreOpt::optimizeBlock(MachineBasicBlock &MBB,
   //        ; becomes
   //        add x8, x0, a * (1<<12)
   //        ldr x1, [x8, imm12]
-  for (MachineBasicBlock::iterator MBBI = MBB.begin(), E = MBB.end();
-       MBBI != E;) {
-    int Scale;
-    if (isMergeableIndexLdSt(*MBBI, Scale) && tryToMergeIndexLdSt(MBBI, Scale))
-      Modified = true;
-    else
-      ++MBBI;
+  if (HasMergeableIndex && HasMovK) {
+    for (MachineBasicBlock::iterator MBBI = MBB.begin(), E = MBB.end();
+         MBBI != E;) {
+      int Scale;
+      if (isMergeableIndexLdSt(*MBBI, Scale) &&
+          tryToMergeIndexLdSt(MBBI, Scale))
+        Modified = true;
+      else
+        ++MBBI;
+    }
   }
 
   // 6) Replace UMOV (lane 0) + GPR store with a direct FPR sub-register store.
@@ -3272,12 +3328,14 @@ bool AArch64LoadStoreOpt::optimizeBlock(MachineBasicBlock &MBB,
   //        strh w8, [x0]
   //        ; becomes
   //        str h0, [x0]
-  for (MachineBasicBlock::iterator MBBI = MBB.begin(), E = MBB.end();
-       MBBI != E;) {
-    if (tryToReplaceUMOVStore(MBBI))
-      Modified = true;
-    else
-      ++MBBI;
+  if (HasUMOV) {
+    for (MachineBasicBlock::iterator MBBI = MBB.begin(), E = MBB.end();
+         MBBI != E;) {
+      if (tryToReplaceUMOVStore(MBBI))
+        Modified = true;
+      else
+        ++MBBI;
+    }
   }
 
   return Modified;
