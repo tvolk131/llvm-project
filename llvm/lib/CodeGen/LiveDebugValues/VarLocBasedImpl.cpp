@@ -825,6 +825,9 @@ private:
     /// location.
     SmallDenseMap<LocIndex::u32_location_t, std::vector<VarLoc>> Loc2Vars;
 
+    bool HasWasmLocs = false;
+    bool HasSpillLocs = false;
+
   public:
     /// Retrieve LocIndices for \p VL.
     LocIndices insert(const VarLoc &VL) {
@@ -846,10 +849,14 @@ private:
                                (LocIndex::kFirstVirtualRegLocation <= RegNo);
                       }) &&
                "Physical or virtual register out of range?");
-        if (VL.containsSpillLocs())
+        if (VL.containsSpillLocs()) {
           Locations.push_back(LocIndex::kSpillLocation);
-        if (VL.containsWasmLocs())
+          HasSpillLocs = true;
+        }
+        if (VL.containsWasmLocs()) {
           Locations.push_back(LocIndex::kWasmLocation);
+          HasWasmLocs = true;
+        }
       } else if (VL.EVKind != VarLoc::EntryValueLocKind::EntryValueKind) {
         LocIndex::u32_location_t Loc = LocIndex::kEntryValueBackupLocation;
         Locations.push_back(Loc);
@@ -876,6 +883,9 @@ private:
       assert(LocIt != Loc2Vars.end() && "Location not tracked");
       return LocIt->second[ID.Index];
     }
+
+    bool hasWasmLocs() const { return HasWasmLocs; }
+    bool hasSpillLocs() const { return HasSpillLocs; }
   };
 
   using VarLocInMBB =
@@ -963,6 +973,8 @@ private:
     void insertFromLocSet(const VarLocSet &ToLoad, const VarLocMap &Map);
 
     std::optional<LocIndices> getEntryValueBackup(DebugVariable Var);
+
+    bool hasEntryValueBackups() const { return !EntryValuesBackupVars.empty(); }
 
     /// Empty the set.
     void clear() {
@@ -1185,6 +1197,8 @@ void VarLocBasedLDV::OpenRangesSet::erase(const VarLoc &VL) {
 void VarLocBasedLDV::OpenRangesSet::erase(const VarLocsInRange &KillSet,
                                           const VarLocMap &VarLocIDs,
                                           LocIndex::u32_location_t Location) {
+  if (KillSet.empty())
+    return;
   VarLocSet RemoveSet(Alloc);
   for (LocIndex::u32_index_t ID : KillSet) {
     const VarLoc &VL = VarLocIDs[LocIndex(Location, ID)];
@@ -1237,12 +1251,17 @@ void VarLocBasedLDV::collectIDsForRegs(VarLocsInRange &Collected,
   if (CollectFrom.empty())
     return;
   SmallVector<Register, 32> SortedRegs;
-  append_range(SortedRegs, Regs);
-  llvm::sort(SortedRegs, [](Register LHS, Register RHS) { return LHS < RHS; });
-  SortedRegs.erase(llvm::unique(SortedRegs), SortedRegs.end());
-  auto It = CollectFrom.find(LocIndex::rawIndexForReg(SortedRegs.front()));
+  ArrayRef<Register> RegsToScan = Regs;
+  if (Regs.size() > 1) {
+    append_range(SortedRegs, Regs);
+    llvm::sort(SortedRegs,
+               [](Register LHS, Register RHS) { return LHS < RHS; });
+    SortedRegs.erase(llvm::unique(SortedRegs), SortedRegs.end());
+    RegsToScan = SortedRegs;
+  }
+  auto It = CollectFrom.find(LocIndex::rawIndexForReg(RegsToScan.front()));
   auto End = CollectFrom.end();
-  for (Register Reg : SortedRegs) {
+  for (Register Reg : RegsToScan) {
     // The half-open interval [FirstIndexForReg, FirstInvalidIndex) contains
     // all possible VarLoc IDs for VarLocs with MLs of kind RegisterKind which
     // live in Reg.
@@ -1626,6 +1645,11 @@ void VarLocBasedLDV::transferRegisterDef(MachineInstr &MI,
   MachineFunction *MF = MI.getMF();
   const TargetLowering *TLI = MF->getSubtarget().getTargetLowering();
   Register SP = TLI->getStackPointerRegisterToSaveRestore();
+  // RegSetInstrs is only queried by removeEntryValue, which requires an active
+  // entry-value backup. Entry-value backups are only loaded at block entry (or
+  // copied from an existing backup), so once EntryValuesBackupVars is empty it
+  // stays empty for the remainder of the block.
+  bool TrackRegSet = OpenRanges.hasEntryValueBackups();
 
   // Find the regs killed by MI, and find regmasks of preserved regs.
   SmallVector<Register, 32> DeadRegs;
@@ -1637,8 +1661,8 @@ void VarLocBasedLDV::transferRegisterDef(MachineInstr &MI,
       // Remove ranges of all aliased registers.
       for (MCRegAliasIterator RAI(MO.getReg(), TRI, true); RAI.isValid(); ++RAI)
         DeadRegs.push_back((*RAI).id());
-      RegSetInstrs.erase(MO.getReg());
-      RegSetInstrs.insert({MO.getReg(), &MI});
+      if (TrackRegSet)
+        RegSetInstrs[MO.getReg()] = &MI;
     } else if (MO.isRegMask()) {
       RegMasks.push_back(MO.getRegMask());
     }
@@ -1663,11 +1687,10 @@ void VarLocBasedLDV::transferRegisterDef(MachineInstr &MI,
           any_of(RegMasks, [Reg](const uint32_t *RegMask) {
             return MachineOperand::clobbersPhysReg(RegMask, Reg);
           });
-      if (AnyRegMaskKillsReg)
-        DeadRegs.push_back(Reg);
       if (AnyRegMaskKillsReg) {
-        RegSetInstrs.erase(Reg);
-        RegSetInstrs.insert({Reg, &MI});
+        DeadRegs.push_back(Reg);
+        if (TrackRegSet)
+          RegSetInstrs[Reg] = &MI;
       }
     }
   }
@@ -1677,6 +1700,8 @@ void VarLocBasedLDV::transferRegisterDef(MachineInstr &MI,
 
   VarLocsInRange KillSet;
   collectIDsForRegs(KillSet, DeadRegs, OpenRanges.getVarLocs(), VarLocIDs);
+  if (KillSet.empty())
+    return;
   OpenRanges.erase(KillSet, VarLocIDs, LocIndex::kUniversalLocation);
 
   if (ShouldEmitDebugEntryValues)
@@ -1686,6 +1711,8 @@ void VarLocBasedLDV::transferRegisterDef(MachineInstr &MI,
 void VarLocBasedLDV::transferWasmDef(MachineInstr &MI,
                                      OpenRangesSet &OpenRanges,
                                      VarLocMap &VarLocIDs) {
+  if (!VarLocIDs.hasWasmLocs())
+    return;
   // If this is not a Wasm local.set or local.tee, which sets local values,
   // return.
   int Index;
@@ -1786,6 +1813,9 @@ void VarLocBasedLDV::transferSpillOrRestoreInst(MachineInstr &MI,
                                                  OpenRangesSet &OpenRanges,
                                                  VarLocMap &VarLocIDs,
                                                  TransferMap &Transfers) {
+  if (!MI.hasOneMemOperand())
+    return;
+
   MachineFunction *MF = MI.getMF();
   TransferKind TKind;
   Register Reg;
@@ -1796,44 +1826,48 @@ void VarLocBasedLDV::transferSpillOrRestoreInst(MachineInstr &MI,
   // First, if there are any DBG_VALUEs pointing at a spill slot that is
   // written to, then close the variable location. The value in memory
   // will have changed.
-  VarLocsInRange KillSet;
-  if (isSpillInstruction(MI, MF)) {
-    Loc = extractSpillBaseRegAndOffset(MI);
-    for (uint64_t ID : OpenRanges.getSpillVarLocs()) {
-      LocIndex Idx = LocIndex::fromRawInteger(ID);
-      const VarLoc &VL = VarLocIDs[Idx];
-      assert(VL.containsSpillLocs() && "Broken VarLocSet?");
-      if (VL.usesSpillLoc(*Loc)) {
-        // This location is overwritten by the current instruction -- terminate
-        // the open range, and insert an explicit DBG_VALUE $noreg.
-        //
-        // Doing this at a later stage would require re-interpreting all
-        // DBG_VALUes and DIExpressions to identify whether they point at
-        // memory, and then analysing all memory writes to see if they
-        // overwrite that memory, which is expensive.
-        //
-        // At this stage, we already know which DBG_VALUEs are for spills and
-        // where they are located; it's best to fix handle overwrites now.
-        KillSet.insert(ID);
-        unsigned SpillLocIdx = VL.getSpillLocIdx(*Loc);
-        VarLoc::MachineLoc OldLoc = VL.Locs[SpillLocIdx];
-        VarLoc UndefVL = VarLoc::CreateCopyLoc(VL, OldLoc, 0);
-        LocIndices UndefLocIDs = VarLocIDs.insert(UndefVL);
-        Transfers.push_back({&MI, UndefLocIDs.back()});
+  bool IsSpill = isSpillInstruction(MI, MF);
+  if (IsSpill && VarLocIDs.hasSpillLocs()) {
+    VarLocsInRange KillSet;
+    auto SpillRange = OpenRanges.getSpillVarLocs();
+    if (!SpillRange.empty()) {
+      Loc = extractSpillBaseRegAndOffset(MI);
+      for (uint64_t ID : SpillRange) {
+        LocIndex Idx = LocIndex::fromRawInteger(ID);
+        const VarLoc &VL = VarLocIDs[Idx];
+        assert(VL.containsSpillLocs() && "Broken VarLocSet?");
+        if (VL.usesSpillLoc(*Loc)) {
+          // This location is overwritten by the current instruction --
+          // terminate the open range, and insert an explicit DBG_VALUE $noreg.
+          //
+          // Doing this at a later stage would require re-interpreting all
+          // DBG_VALUes and DIExpressions to identify whether they point at
+          // memory, and then analysing all memory writes to see if they
+          // overwrite that memory, which is expensive.
+          //
+          // At this stage, we already know which DBG_VALUEs are for spills and
+          // where they are located; it's best to fix handle overwrites now.
+          KillSet.insert(ID);
+          unsigned SpillLocIdx = VL.getSpillLocIdx(*Loc);
+          VarLoc::MachineLoc OldLoc = VL.Locs[SpillLocIdx];
+          VarLoc UndefVL = VarLoc::CreateCopyLoc(VL, OldLoc, 0);
+          LocIndices UndefLocIDs = VarLocIDs.insert(UndefVL);
+          Transfers.push_back({&MI, UndefLocIDs.back()});
+        }
       }
+      OpenRanges.erase(KillSet, VarLocIDs, LocIndex::kSpillLocation);
     }
-    OpenRanges.erase(KillSet, VarLocIDs, LocIndex::kSpillLocation);
   }
 
   // Try to recognise spill and restore instructions that may create a new
   // variable location.
-  if (isLocationSpill(MI, MF, Reg)) {
+  if (IsSpill && isLocationSpill(MI, MF, Reg)) {
     TKind = TransferKind::TransferSpill;
     LLVM_DEBUG(dbgs() << "Recognized as spill: "; MI.dump(););
     LLVM_DEBUG(dbgs() << "Register: " << Reg.id() << " " << printReg(Reg, TRI)
                       << "\n");
   } else {
-    if (!(Loc = isRestoreInstruction(MI, MF, Reg)))
+    if (!VarLocIDs.hasSpillLocs() || !(Loc = isRestoreInstruction(MI, MF, Reg)))
       return;
     TKind = TransferKind::TransferRestore;
     LLVM_DEBUG(dbgs() << "Recognized as restore: "; MI.dump(););
@@ -1891,6 +1925,12 @@ void VarLocBasedLDV::transferRegisterCopy(MachineInstr &MI,
   if (!DestRegOp->isDef())
     return;
 
+  // Skip callee-saved checks when neither entry-value backup tracking nor
+  // killed-register copy propagation can fire.
+  bool HasEVBackups = OpenRanges.hasEntryValueBackups();
+  if (!HasEVBackups && !SrcRegOp->isKill())
+    return;
+
   auto isCalleeSavedReg = [&](Register Reg) {
     for (MCRegAliasIterator RAI(Reg, TRI, true); RAI.isValid(); ++RAI)
       if (CalleeSavedRegs.test((*RAI).id()))
@@ -1912,7 +1952,7 @@ void VarLocBasedLDV::transferRegisterCopy(MachineInstr &MI,
   // Remember an entry value movement. If we encounter a new debug value of
   // a parameter describing only a moving of the value around, rather then
   // modifying it, we are still able to use the entry value if needed.
-  if (isRegOtherThanSPAndFP(*DestRegOp, MI, TRI)) {
+  if (HasEVBackups && isRegOtherThanSPAndFP(*DestRegOp, MI, TRI)) {
     for (uint64_t ID : OpenRanges.getEntryValueBackupVarLocs()) {
       LocIndex Idx = LocIndex::fromRawInteger(ID);
       const VarLoc &VL = VarLocIDs[Idx];
@@ -2039,8 +2079,16 @@ void VarLocBasedLDV::process(MachineInstr &MI, OpenRangesSet &OpenRanges,
                              RegDefToInstMap &RegSetInstrs) {
   if (!MI.isDebugInstr())
     LastNonDbgMI = &MI;
-  transferDebugValue(MI, OpenRanges, VarLocIDs, EntryValTransfers,
-                     RegSetInstrs);
+  if (MI.isDebugValue()) {
+    transferDebugValue(MI, OpenRanges, VarLocIDs, EntryValTransfers,
+                       RegSetInstrs);
+    return;
+  }
+  // Other debug instructions have no effect, and when there are no open ranges
+  // (which also implies no active entry-value backups, so RegSetInstrs cannot
+  // be queried later in this block), none of the transfer functions can act.
+  if (MI.isDebugInstr() || OpenRanges.getVarLocs().empty())
+    return;
   transferRegisterDef(MI, OpenRanges, VarLocIDs, EntryValTransfers,
                       RegSetInstrs);
   transferWasmDef(MI, OpenRanges, VarLocIDs);
