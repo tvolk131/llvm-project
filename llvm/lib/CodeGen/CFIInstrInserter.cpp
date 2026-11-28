@@ -46,6 +46,11 @@ public:
     if (MF.usesWindowsUnwindInfo())
       return false;
 
+    // Without frame instructions or BB sections, every block keeps the initial
+    // CFA state and no CFI instructions or diagnostics can be emitted.
+    if (MF.getFrameInstructions().empty() && !MF.hasBBSections())
+      return false;
+
     MBBVector.resize(MF.getNumBlockIDs());
     calculateCFAInfo(MF);
 
@@ -155,10 +160,16 @@ private:
 
   /// Contains cfa offset and register values valid at entry and exit of basic
   /// blocks.
-  std::vector<MBBCFAInfo> MBBVector;
+  SmallVector<MBBCFAInfo, 8> MBBVector;
 
   /// Map the callee save registers to the locations where they are saved.
   SmallDenseMap<unsigned, CSRSavedLocation, 16> CSRLocMap;
+
+  /// True if the function has any CFI instructions that save or restore CSRs.
+  bool HasCSRFrameInsts = false;
+  /// Reusable scratch bitvectors for calculateOutgoingCFAInfo.
+  BitVector CSRSaved;
+  BitVector CSRRestored;
 
   /// Calculate cfa offset and register values valid at entry and exit for all
   /// basic blocks in a function.
@@ -224,6 +235,20 @@ CFIInstrInserterPass::run(MachineFunction &MF,
   return PreservedAnalyses::all();
 }
 
+static bool hasCSRFrameInstrs(const MachineFunction &MF) {
+  return any_of(MF.getFrameInstructions(), [](const MCCFIInstruction &CFI) {
+    switch (CFI.getOperation()) {
+    case MCCFIInstruction::OpOffset:
+    case MCCFIInstruction::OpRegister:
+    case MCCFIInstruction::OpRelOffset:
+    case MCCFIInstruction::OpRestore:
+      return true;
+    default:
+      return false;
+    }
+  });
+}
+
 void CFIInstrInserterImpl::calculateCFAInfo(MachineFunction &MF) {
   const TargetRegisterInfo &TRI = *MF.getSubtarget().getRegisterInfo();
   // Initial CFA offset value i.e. the one valid at the beginning of the
@@ -235,7 +260,14 @@ void CFIInstrInserterImpl::calculateCFAInfo(MachineFunction &MF) {
   Register InitialRegister =
       MF.getSubtarget().getFrameLowering()->getInitialCFARegister(MF);
   unsigned DwarfInitialRegister = TRI.getDwarfRegNum(InitialRegister, true);
-  unsigned NumRegs = TRI.getNumSupportedRegs(MF);
+
+  HasCSRFrameInsts = hasCSRFrameInstrs(MF);
+  unsigned NumRegs = 0;
+  if (HasCSRFrameInsts) {
+    NumRegs = TRI.getNumSupportedRegs(MF);
+    CSRSaved.resize(NumRegs);
+    CSRRestored.resize(NumRegs);
+  }
 
   // Initialize MBBMap.
   for (MachineBasicBlock &MBB : MF) {
@@ -245,8 +277,10 @@ void CFIInstrInserterImpl::calculateCFAInfo(MachineFunction &MF) {
     MBBInfo.OutgoingCFAOffset = InitialOffset;
     MBBInfo.IncomingCFARegister = DwarfInitialRegister;
     MBBInfo.OutgoingCFARegister = DwarfInitialRegister;
-    MBBInfo.IncomingCSRSaved.resize(NumRegs);
-    MBBInfo.OutgoingCSRSaved.resize(NumRegs);
+    if (HasCSRFrameInsts) {
+      MBBInfo.IncomingCSRSaved.resize(NumRegs);
+      MBBInfo.OutgoingCSRSaved.resize(NumRegs);
+    }
   }
   CSRLocMap.clear();
 
@@ -264,9 +298,7 @@ void CFIInstrInserterImpl::calculateOutgoingCFAInfo(MBBCFAInfo &MBBInfo) {
   unsigned SetRegister = MBBInfo.IncomingCFARegister;
   MachineFunction *MF = MBBInfo.MBB->getParent();
   const std::vector<MCCFIInstruction> &Instrs = MF->getFrameInstructions();
-  const TargetRegisterInfo &TRI = *MF->getSubtarget().getRegisterInfo();
-  unsigned NumRegs = TRI.getNumSupportedRegs(*MF);
-  BitVector CSRSaved(NumRegs), CSRRestored(NumRegs);
+  bool HasCSRChange = false;
 
 #ifndef NDEBUG
   int RememberState = 0;
@@ -304,6 +336,7 @@ void CFIInstrInserterImpl::calculateOutgoingCFAInfo(MBBCFAInfo &MBBInfo) {
         break;
       case MCCFIInstruction::OpRestore:
         CSRRestored.set(CFI.getRegister());
+        HasCSRChange = true;
         break;
       case MCCFIInstruction::OpLLVMDefAspaceCfa:
         // TODO: Add support for handling cfi_def_aspace_cfa.
@@ -368,6 +401,7 @@ void CFIInstrInserterImpl::calculateOutgoingCFAInfo(MBBCFAInfo &MBBInfo) {
           reportFatalInternalError(
               "Different saved locations for the same CSR");
         CSRSaved.set(CFI.getRegister());
+        HasCSRChange = true;
       }
     }
   }
@@ -387,9 +421,17 @@ void CFIInstrInserterImpl::calculateOutgoingCFAInfo(MBBCFAInfo &MBBInfo) {
   MBBInfo.OutgoingCFARegister = SetRegister;
 
   // Update outgoing CSR info.
-  BitVector::apply([](auto x, auto y, auto z) { return (x | y) & ~z; },
-                   MBBInfo.OutgoingCSRSaved, MBBInfo.IncomingCSRSaved, CSRSaved,
-                   CSRRestored);
+  if (HasCSRFrameInsts) {
+    if (HasCSRChange) {
+      BitVector::apply([](auto x, auto y, auto z) { return (x | y) & ~z; },
+                       MBBInfo.OutgoingCSRSaved, MBBInfo.IncomingCSRSaved,
+                       CSRSaved, CSRRestored);
+      CSRSaved.reset();
+      CSRRestored.reset();
+    } else {
+      MBBInfo.OutgoingCSRSaved = MBBInfo.IncomingCSRSaved;
+    }
+  }
 }
 
 void CFIInstrInserterImpl::updateSuccCFAInfo(MBBCFAInfo &MBBInfo) {
@@ -424,7 +466,12 @@ bool CFIInstrInserterImpl::insertCFIInstrs(MachineFunction &MF) {
 
     const MBBCFAInfo &MBBInfo = MBBVector[MBB.getNumber()];
     auto MBBI = MBBInfo.MBB->begin();
-    DebugLoc DL = MBBInfo.MBB->findDebugLoc(MBBI);
+    std::optional<DebugLoc> DL;
+    auto getDL = [&]() -> const DebugLoc & {
+      if (!DL)
+        DL = MBBInfo.MBB->findDebugLoc(MBBI);
+      return *DL;
+    };
 
     // If the current MBB will be placed in a unique section, a full DefCfa
     // must be emitted.
@@ -439,7 +486,8 @@ bool CFIInstrInserterImpl::insertCFIInstrs(MachineFunction &MF) {
       // register for this block.
       unsigned CFIIndex = MF.addFrameInst(MCCFIInstruction::cfiDefCfa(
           nullptr, MBBInfo.IncomingCFARegister, getCorrectCFAOffset(&MBB)));
-      BuildMI(*MBBInfo.MBB, MBBI, DL, TII->get(TargetOpcode::CFI_INSTRUCTION))
+      BuildMI(*MBBInfo.MBB, MBBI, getDL(),
+              TII->get(TargetOpcode::CFI_INSTRUCTION))
           .addCFIIndex(CFIIndex);
       InsertedCFIInstr = true;
     } else if (PrevMBBInfo->OutgoingCFAOffset != MBBInfo.IncomingCFAOffset) {
@@ -448,7 +496,8 @@ bool CFIInstrInserterImpl::insertCFIInstrs(MachineFunction &MF) {
       // offset for this block.
       unsigned CFIIndex = MF.addFrameInst(MCCFIInstruction::cfiDefCfaOffset(
           nullptr, getCorrectCFAOffset(&MBB)));
-      BuildMI(*MBBInfo.MBB, MBBI, DL, TII->get(TargetOpcode::CFI_INSTRUCTION))
+      BuildMI(*MBBInfo.MBB, MBBI, getDL(),
+              TII->get(TargetOpcode::CFI_INSTRUCTION))
           .addCFIIndex(CFIIndex);
       InsertedCFIInstr = true;
     } else if (PrevMBBInfo->OutgoingCFARegister !=
@@ -456,7 +505,8 @@ bool CFIInstrInserterImpl::insertCFIInstrs(MachineFunction &MF) {
       unsigned CFIIndex =
           MF.addFrameInst(MCCFIInstruction::createDefCfaRegister(
               nullptr, MBBInfo.IncomingCFARegister));
-      BuildMI(*MBBInfo.MBB, MBBI, DL, TII->get(TargetOpcode::CFI_INSTRUCTION))
+      BuildMI(*MBBInfo.MBB, MBBI, getDL(),
+              TII->get(TargetOpcode::CFI_INSTRUCTION))
           .addCFIIndex(CFIIndex);
       InsertedCFIInstr = true;
     }
@@ -469,40 +519,46 @@ bool CFIInstrInserterImpl::insertCFIInstrs(MachineFunction &MF) {
       continue;
     }
 
-    BitVector::apply([](auto x, auto y) { return x & ~y; }, SetDifference,
-                     PrevMBBInfo->OutgoingCSRSaved, MBBInfo.IncomingCSRSaved);
-    for (int Reg : SetDifference.set_bits()) {
-      unsigned CFIIndex =
-          MF.addFrameInst(MCCFIInstruction::createRestore(nullptr, Reg));
-      BuildMI(*MBBInfo.MBB, MBBI, DL, TII->get(TargetOpcode::CFI_INSTRUCTION))
-          .addCFIIndex(CFIIndex);
-      InsertedCFIInstr = true;
-    }
+    if (HasCSRFrameInsts &&
+        PrevMBBInfo->OutgoingCSRSaved != MBBInfo.IncomingCSRSaved) {
+      BitVector::apply([](auto x, auto y) { return x & ~y; }, SetDifference,
+                       PrevMBBInfo->OutgoingCSRSaved, MBBInfo.IncomingCSRSaved);
+      for (int Reg : SetDifference.set_bits()) {
+        unsigned CFIIndex =
+            MF.addFrameInst(MCCFIInstruction::createRestore(nullptr, Reg));
+        BuildMI(*MBBInfo.MBB, MBBI, getDL(),
+                TII->get(TargetOpcode::CFI_INSTRUCTION))
+            .addCFIIndex(CFIIndex);
+        InsertedCFIInstr = true;
+      }
 
-    BitVector::apply([](auto x, auto y) { return x & ~y; }, SetDifference,
-                     MBBInfo.IncomingCSRSaved, PrevMBBInfo->OutgoingCSRSaved);
-    for (int Reg : SetDifference.set_bits()) {
-      auto it = CSRLocMap.find(Reg);
-      assert(it != CSRLocMap.end() && "Reg should have an entry in CSRLocMap");
-      unsigned CFIIndex;
-      CSRSavedLocation RO = it->second;
-      switch (RO.K) {
-      case CSRSavedLocation::CFAOffset: {
-        CFIIndex = MF.addFrameInst(
-            MCCFIInstruction::createOffset(nullptr, Reg, RO.getOffset()));
-        break;
+      BitVector::apply([](auto x, auto y) { return x & ~y; }, SetDifference,
+                       MBBInfo.IncomingCSRSaved, PrevMBBInfo->OutgoingCSRSaved);
+      for (int Reg : SetDifference.set_bits()) {
+        auto it = CSRLocMap.find(Reg);
+        assert(it != CSRLocMap.end() &&
+               "Reg should have an entry in CSRLocMap");
+        unsigned CFIIndex;
+        CSRSavedLocation RO = it->second;
+        switch (RO.K) {
+        case CSRSavedLocation::CFAOffset: {
+          CFIIndex = MF.addFrameInst(
+              MCCFIInstruction::createOffset(nullptr, Reg, RO.getOffset()));
+          break;
+        }
+        case CSRSavedLocation::Register: {
+          CFIIndex = MF.addFrameInst(
+              MCCFIInstruction::createRegister(nullptr, Reg, RO.getRegister()));
+          break;
+        }
+        default:
+          llvm_unreachable("Invalid CSRSavedLocation!");
+        }
+        BuildMI(*MBBInfo.MBB, MBBI, getDL(),
+                TII->get(TargetOpcode::CFI_INSTRUCTION))
+            .addCFIIndex(CFIIndex);
+        InsertedCFIInstr = true;
       }
-      case CSRSavedLocation::Register: {
-        CFIIndex = MF.addFrameInst(
-            MCCFIInstruction::createRegister(nullptr, Reg, RO.getRegister()));
-        break;
-      }
-      default:
-        llvm_unreachable("Invalid CSRSavedLocation!");
-      }
-      BuildMI(*MBBInfo.MBB, MBBI, DL, TII->get(TargetOpcode::CFI_INSTRUCTION))
-          .addCFIIndex(CFIIndex);
-      InsertedCFIInstr = true;
     }
 
     PrevMBBInfo = &MBBInfo;
