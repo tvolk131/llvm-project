@@ -139,23 +139,30 @@ bool CanonicalizeFreezeInLoopsImpl::run() {
   if (!L->isLoopSimplifyForm())
     return false;
 
+  BasicBlock *Latch = L->getLoopLatch();
+  assert(Latch && "LoopSimplify form implies a single latch");
+
   SmallSetVector<FrozenIndPHIInfo, 4> Candidates;
 
+  auto HasFreezeUser = [](const Value *V) {
+    return llvm::any_of(
+        V->users(), [](const User *U) { return isa<FreezeInst>(U); });
+  };
+
   for (auto &PHI : L->getHeader()->phis()) {
-    InductionDescriptor ID;
-    if (!InductionDescriptor::isInductionPHI(&PHI, L, &SE, ID))
+    // Cheap pre-checks before invoking ScalarEvolution in isInductionPHI:
+    // only integer PHIs have an induction binop (pointer PHIs produce a null
+    // InductionBinOp and are skipped), and it is always the latch incoming
+    // value.
+    if (!PHI.getType()->isIntegerTy())
+      continue;
+    auto *StepInst =
+        dyn_cast<BinaryOperator>(PHI.getIncomingValueForBlock(Latch));
+    if (!StepInst || !canHandleInst(StepInst))
       continue;
 
-    LLVM_DEBUG(dbgs() << "canonfr: PHI: " << PHI << "\n");
-    FrozenIndPHIInfo Info(&PHI, ID.getInductionBinOp());
-    if (!Info.StepInst || !canHandleInst(Info.StepInst)) {
-      // The stepping instruction has unknown form.
-      // Ignore this PHI.
-      continue;
-    }
-
-    Info.StepValIdx = Info.StepInst->getOperand(0) == &PHI;
-    Value *StepV = Info.StepInst->getOperand(Info.StepValIdx);
+    unsigned StepValIdx = StepInst->getOperand(0) == &PHI;
+    Value *StepV = StepInst->getOperand(StepValIdx);
     if (auto *StepI = dyn_cast<Instruction>(StepV)) {
       if (L->contains(StepI->getParent())) {
         // The step value is inside the loop. Freezing step value will introduce
@@ -163,6 +170,19 @@ bool CanonicalizeFreezeInLoopsImpl::run() {
         continue;
       }
     }
+
+    if (!HasFreezeUser(&PHI) && !HasFreezeUser(StepInst))
+      continue;
+
+    InductionDescriptor ID;
+    if (!InductionDescriptor::isInductionPHI(&PHI, L, &SE, ID))
+      continue;
+
+    LLVM_DEBUG(dbgs() << "canonfr: PHI: " << PHI << "\n");
+    assert(ID.getInductionBinOp() == StepInst &&
+           "Expected induction binop to match latch incoming value");
+    FrozenIndPHIInfo Info(&PHI, StepInst);
+    Info.StepValIdx = StepValIdx;
 
     auto Visit = [&](User *U) {
       if (auto *FI = dyn_cast<FreezeInst>(U)) {
