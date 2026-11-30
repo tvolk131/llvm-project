@@ -20,6 +20,7 @@
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
 #include "llvm/Support/Alignment.h"
+#include <utility>
 
 using namespace llvm;
 
@@ -34,10 +35,12 @@ class AArch64CompressJumpTablesImpl {
   const TargetInstrInfo *TII = nullptr;
   MachineFunction *MF = nullptr;
   SmallVector<int, 8> BlockInfo;
+  SmallVector<std::pair<MachineInstr *, int>, 4> JumpTableInstrs;
 
-  /// Returns the size of instructions in the block \p MBB, or std::nullopt if
-  /// we couldn't get a safe upper bound.
-  std::optional<int> computeBlockSize(MachineBasicBlock &MBB);
+  /// Returns the size of instructions in the block \p MBB starting at
+  /// \p BlockOffset, or std::nullopt if we couldn't get a safe upper bound.
+  /// Also records JumpTableDest32 instructions and their upper-bound offsets.
+  std::optional<int> scanBlock(MachineBasicBlock &MBB, unsigned BlockOffset);
 
   /// Gather information about the function, returns false if we can't perform
   /// this optimization for some reason.
@@ -70,15 +73,18 @@ INITIALIZE_PASS(AArch64CompressJumpTablesLegacy, DEBUG_TYPE,
                 "AArch64 compress jump tables pass", false, false)
 
 std::optional<int>
-AArch64CompressJumpTablesImpl::computeBlockSize(MachineBasicBlock &MBB) {
+AArch64CompressJumpTablesImpl::scanBlock(MachineBasicBlock &MBB,
+                                         unsigned BlockOffset) {
   int Size = 0;
-  for (const MachineInstr &MI : MBB) {
+  for (MachineInstr &MI : MBB) {
     // Inline asm may contain some directives like .bytes which we don't
     // currently have the ability to parse accurately. To be safe, just avoid
     // computing a size and bail out.
     if (MI.getOpcode() == AArch64::INLINEASM ||
         MI.getOpcode() == AArch64::INLINEASM_BR)
       return std::nullopt;
+    if (MI.getOpcode() == AArch64::JumpTableDest32)
+      JumpTableInstrs.emplace_back(&MI, BlockOffset + Size);
     Size += TII->getInstSizeInBytes(MI);
   }
   return Size;
@@ -87,6 +93,7 @@ AArch64CompressJumpTablesImpl::computeBlockSize(MachineBasicBlock &MBB) {
 bool AArch64CompressJumpTablesImpl::scanFunction() {
   BlockInfo.clear();
   BlockInfo.resize(MF->getNumBlockIDs());
+  JumpTableInstrs.clear();
 
   // NOTE: BlockSize, Offset, OffsetAfterAlignment are all upper bounds.
 
@@ -98,7 +105,7 @@ bool AArch64CompressJumpTablesImpl::scanFunction() {
     if (Alignment > Align(4))
       OffsetAfterAlignment += Alignment.value() - 4;
     BlockInfo[MBB.getNumber()] = OffsetAfterAlignment;
-    auto BlockSize = computeBlockSize(MBB);
+    auto BlockSize = scanBlock(MBB, OffsetAfterAlignment);
     if (!BlockSize)
       return false;
     Offset = OffsetAfterAlignment + *BlockSize;
@@ -108,8 +115,8 @@ bool AArch64CompressJumpTablesImpl::scanFunction() {
 
 bool AArch64CompressJumpTablesImpl::compressJumpTable(MachineInstr &MI,
                                                       int Offset) {
-  if (MI.getOpcode() != AArch64::JumpTableDest32)
-    return false;
+  assert(MI.getOpcode() == AArch64::JumpTableDest32 &&
+         "Expected JumpTableDest32");
 
   int JTIdx = MI.getOperand(4).getIndex();
   auto &JTInfo = *MF->getJumpTableInfo();
@@ -173,13 +180,8 @@ bool AArch64CompressJumpTablesImpl::run(MachineFunction &MFIn) {
   if (!scanFunction())
     return false;
 
-  for (MachineBasicBlock &MBB : *MF) {
-    int Offset = BlockInfo[MBB.getNumber()];
-    for (MachineInstr &MI : MBB) {
-      Changed |= compressJumpTable(MI, Offset);
-      Offset += TII->getInstSizeInBytes(MI);
-    }
-  }
+  for (auto [MI, Offset] : JumpTableInstrs)
+    Changed |= compressJumpTable(*MI, Offset);
 
   return Changed;
 }
