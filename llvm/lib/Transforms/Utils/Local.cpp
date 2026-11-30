@@ -1860,9 +1860,46 @@ void llvm::ConvertDebugDeclareToDebugValue(DbgVariableRecord *DVR, PHINode *APN,
   }
 }
 
+/// Return the static scalar alloca referenced by \p DDI if it is a candidate
+/// for lowering by LowerDbgDeclare, or nullptr otherwise.
+static AllocaInst *getLowerableDeclareAlloca(DbgVariableRecord *DDI) {
+  AllocaInst *AI = dyn_cast_or_null<AllocaInst>(DDI->getVariableLocationOp(0));
+  if (!AI || !isa<Constant>(AI->getArraySize()) || isCompositeType(DDI))
+    return nullptr;
+  return AI;
+}
+
 /// LowerDbgDeclare - Lowers llvm.dbg.declare intrinsics into appropriate set
 /// of llvm.dbg.value intrinsics.
 bool llvm::LowerDbgDeclare(Function &F) {
+  // Fast pre-check: avoid scanning every instruction's DbgRecords and
+  // constructing DIBuilder when no alloca has a lowerable dbg.declare.
+  bool HasLowerableDeclare = false;
+  SmallVector<DbgVariableRecord *, 4> DbgUsers;
+  for (BasicBlock &BB : F) {
+    for (Instruction &I : BB) {
+      auto *AI = dyn_cast<AllocaInst>(&I);
+      if (!AI || !AI->isUsedByMetadata() || !isa<Constant>(AI->getArraySize()))
+        continue;
+      DbgUsers.clear();
+      findDbgUsers(AI, DbgUsers);
+      for (DbgVariableRecord *DVR : DbgUsers) {
+        if (DVR->getType() == DbgVariableRecord::LocationType::Declare &&
+            getLowerableDeclareAlloca(DVR) == AI) {
+          HasLowerableDeclare = true;
+          break;
+        }
+      }
+      if (HasLowerableDeclare)
+        break;
+    }
+    if (HasLowerableDeclare)
+      break;
+  }
+
+  if (!HasLowerableDeclare)
+    return false;
+
   bool Changed = false;
   DIBuilder DIB(*F.getParent(), /*AllowUnresolved*/ false);
   SmallVector<DbgVariableRecord *> DVRs;
@@ -1879,8 +1916,6 @@ bool llvm::LowerDbgDeclare(Function &F) {
     return Changed;
 
   auto LowerOne = [&](DbgVariableRecord *DDI) {
-    AllocaInst *AI =
-        dyn_cast_or_null<AllocaInst>(DDI->getVariableLocationOp(0));
     // If this is an alloca for a scalar variable, insert a dbg.value
     // at each load and store to the alloca and erase the dbg.declare.
     // The dbg.values allow tracking a variable even if it is not
@@ -1889,7 +1924,8 @@ bool llvm::LowerDbgDeclare(Function &F) {
     // passes will attempt to elide the stack slot.
     // Skip VLAs (dynamic allocas) and composite types (arrays/structs) since
     // they can't be represented as a single dbg.value.
-    if (!AI || !isa<Constant>(AI->getArraySize()) || isCompositeType(DDI))
+    AllocaInst *AI = getLowerableDeclareAlloca(DDI);
+    if (!AI)
       return;
 
     // A volatile load/store means that the alloca can't be elided anyway.
