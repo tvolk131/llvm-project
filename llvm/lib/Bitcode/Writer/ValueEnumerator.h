@@ -78,13 +78,6 @@ private:
 
     /// Check if this has a function tag, and it's different from NewF.
     bool hasDifferentFunction(unsigned NewF) const { return F && F != NewF; }
-
-    /// Fetch the MD this references out of the given metadata array.
-    const Metadata *get(ArrayRef<const Metadata *> MDs) const {
-      assert(ID && "Expected non-zero ID");
-      assert(ID <= MDs.size() && "Expected valid ID");
-      return MDs[ID - 1];
-    }
   };
 
   using MetadataMapType = DenseMap<const Metadata *, MDIndex>;
