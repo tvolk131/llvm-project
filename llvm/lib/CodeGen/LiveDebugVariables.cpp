@@ -477,7 +477,7 @@ public:
   /// Compute the live intervals of all locations after collecting all their
   /// def points.
   void computeIntervals(MachineRegisterInfo &MRI, const TargetRegisterInfo &TRI,
-                        LiveIntervals &LIS, LexicalScopes &LS);
+                        LiveIntervals &LIS, LexicalScopes *LS);
 
   /// Replace OldReg ranges with NewRegs ranges where NewRegs is
   /// live. Returns true if any changes were made.
@@ -1135,7 +1135,7 @@ void UserValue::addDefsFromCopies(
 
 void UserValue::computeIntervals(MachineRegisterInfo &MRI,
                                  const TargetRegisterInfo &TRI,
-                                 LiveIntervals &LIS, LexicalScopes &LS) {
+                                 LiveIntervals &LIS, LexicalScopes *LS) {
   SmallVector<std::pair<SlotIndex, DbgVariableValue>, 16> Defs;
 
   // Collect all defs to be extended (Skipping undefs).
@@ -1214,7 +1214,8 @@ void UserValue::computeIntervals(MachineRegisterInfo &MRI,
   if (!dl.getInlinedAt())
     return;
 
-  LexicalScope *Scope = LS.findLexicalScope(dl);
+  assert(LS && "LexicalScopes must be scanned when inlined UserValues exist");
+  LexicalScope *Scope = LS->findLexicalScope(dl);
   if (!Scope)
     return;
 
@@ -1283,11 +1284,20 @@ void UserValue::computeIntervals(MachineRegisterInfo &MRI,
 }
 
 void LiveDebugVariables::LDVImpl::computeIntervals() {
-  LexicalScopes LS;
-  LS.scanFunction(*MF);
+  if (userValues.empty())
+    return;
+
+  // UserValue::computeIntervals only queries LexicalScopes for inlined values.
+  std::optional<LexicalScopes> LS;
+  if (any_of(userValues, [](const auto &UV) {
+        return UV->getDebugLoc().getInlinedAt() != nullptr;
+      })) {
+    LS.emplace();
+    LS->scanFunction(*MF);
+  }
 
   for (const auto &UV : userValues) {
-    UV->computeIntervals(MF->getRegInfo(), *TRI, *LIS, LS);
+    UV->computeIntervals(MF->getRegInfo(), *TRI, *LIS, LS ? &*LS : nullptr);
     UV->mapVirtRegs(this);
   }
 }
