@@ -188,7 +188,11 @@ public:
   /// Clear cache that is used to connect a pass to the analysis (PassInfo).
   void clearAnalysisImpls() {
     AnalysisImpls.clear();
+    ++ClearEpoch;
   }
+
+  /// Monotonically incremented whenever clearAnalysisImpls() is called.
+  uint64_t getClearEpoch() const { return ClearEpoch; }
 
   /// Return analysis result or null if it doesn't exist.
   LLVM_ABI Pass *getAnalysisIfAvailable(AnalysisID ID) const;
@@ -200,6 +204,10 @@ private:
 
   /// PassManager that is used to resolve analysis info
   PMDataManager &PM;
+
+  /// Incremented on each clearAnalysisImpls() call so pass managers can detect
+  /// external resolver clears.
+  uint64_t ClearEpoch = 0;
 };
 
 /// getAnalysisIfAvailable<AnalysisType>() - Subclasses use this function to

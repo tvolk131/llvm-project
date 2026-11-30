@@ -645,6 +645,97 @@ TEST(PassManager, CallbackCallsModifier0) {
 }
 } // namespace
 
+namespace llvm {
+void initializeDummyAnalysisPassPass(PassRegistry &);
+}
+
+namespace {
+struct DummyAnalysisPass : public FunctionPass {
+  static char ID;
+  int Runs = 0;
+  int Releases = 0;
+  DummyAnalysisPass() : FunctionPass(ID) {}
+  bool runOnFunction(Function &F) override {
+    ++Runs;
+    return false;
+  }
+  void releaseMemory() override { ++Releases; }
+  void getAnalysisUsage(AnalysisUsage &AU) const override {
+    AU.setPreservesAll();
+  }
+};
+char DummyAnalysisPass::ID = 0;
+
+struct ResolverClearingConsumerPass : public FunctionPass {
+  static char ID;
+  int Runs = 0;
+  ResolverClearingConsumerPass() : FunctionPass(ID) {
+    initializeDummyAnalysisPassPass(*PassRegistry::getPassRegistry());
+  }
+  bool runOnFunction(Function &F) override {
+    DummyAnalysisPass &A = getAnalysis<DummyAnalysisPass>();
+    EXPECT_GT(A.Runs, 0);
+    ++Runs;
+    return false;
+  }
+  void releaseMemory() override {
+    if (AnalysisResolver *AR = getResolver())
+      AR->clearAnalysisImpls();
+  }
+  void getAnalysisUsage(AnalysisUsage &AU) const override {
+    AU.addRequired<DummyAnalysisPass>();
+    AU.setPreservesAll();
+  }
+};
+char ResolverClearingConsumerPass::ID = 0;
+
+TEST(PassManager, CachedFunctionPassResolverClearAndDynamicAdd) {
+  LLVMContext Context;
+  const char *IR = "define void @f1() { ret void }\n"
+                   "define void @f2() { ret void }\n";
+  SMDiagnostic Err;
+  std::unique_ptr<Module> M = parseAssemblyString(IR, Err, Context);
+  ASSERT_TRUE(M);
+
+  // 1. Resolver cleared externally in releaseMemory() under legacy::PassManager
+  // must be re-initialized for the second function.
+  {
+    auto *A = new DummyAnalysisPass();
+    auto *C = new ResolverClearingConsumerPass();
+    legacy::PassManager PM;
+    PM.add(A);
+    PM.add(C);
+    PM.run(*M);
+    EXPECT_EQ(A->Runs, 2);
+    EXPECT_EQ(C->Runs, 2);
+    EXPECT_EQ(A->Releases, 2);
+  }
+
+  // 2. Adding a pass to legacy::FunctionPassManager after a prior run() must
+  // invalidate cached LastUses and still resolve analyses after cleanup().
+  {
+    auto *A = new DummyAnalysisPass();
+    legacy::FunctionPassManager FPM(M.get());
+    FPM.add(A);
+    FPM.doInitialization();
+    FPM.run(*M->getFunction("f1"));
+    EXPECT_EQ(A->Runs, 1);
+    EXPECT_EQ(A->Releases, 1);
+
+    auto *C = new ResolverClearingConsumerPass();
+    FPM.add(C);
+    FPM.run(*M->getFunction("f2"));
+    EXPECT_EQ(A->Runs, 2);
+    EXPECT_EQ(C->Runs, 1);
+    EXPECT_EQ(A->Releases, 2);
+    FPM.doFinalization();
+  }
+}
+} // namespace
+
+INITIALIZE_PASS(DummyAnalysisPass, "dummy-analysis", "dummy-analysis", false,
+                false)
+
 INITIALIZE_PASS(ModuleNDM, "mndm", "mndm", false, false)
 INITIALIZE_PASS_BEGIN(CGPass, "cgp","cgp", false, false)
 INITIALIZE_PASS_DEPENDENCY(CallGraphWrapperPass)
