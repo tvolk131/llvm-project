@@ -920,11 +920,12 @@ public:
   /// Record a definition of the specified register at the given block / inst.
   /// This doesn't take a ValueIDNum, because the definition and its location
   /// are synonymous.
-  void defReg(Register R, unsigned BB, unsigned Inst) {
+  LocIdx defReg(Register R, unsigned BB, unsigned Inst) {
     unsigned ID = getLocID(R);
     LocIdx Idx = lookupOrTrackRegister(ID);
     ValueIDNum ValueID = {BB, Inst, Idx};
     LocIdxToIDNum[Idx] = ValueID;
+    return Idx;
   }
 
   /// Set a register to a value number. To be used if the value number is
