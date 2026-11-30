@@ -338,6 +338,11 @@ bool MachineLICMBase::runOnMachineFunction(MachineFunction &MF) {
        : &MFAM->getResult<RESULT##Analysis>(MF))
 
 bool MachineLICMImpl::run(MachineFunction &MF) {
+  // Nothing to hoist without loops.
+  MLI = GET_RESULT(MachineLoop, getLI, Info);
+  if (MLI->empty())
+    return false;
+
   AA = MFAM != nullptr
            ? &MFAM->getResult<FunctionAnalysisManagerMachineFunctionProxy>(MF)
                   .getManager()
@@ -353,7 +358,6 @@ bool MachineLICMImpl::run(MachineFunction &MF) {
   MachineDomTreeUpdater DTU(GET_RESULT(MachineDominatorTree, getDomTree, ),
                             MachineDomTreeUpdater::UpdateStrategy::Lazy);
   MDTU = &DTU;
-  MLI = GET_RESULT(MachineLoop, getLI, Info);
 
   Changed = FirstInLoop = false;
   const TargetSubtargetInfo &ST = MF.getSubtarget();
