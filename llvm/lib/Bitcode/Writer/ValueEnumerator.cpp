@@ -890,48 +890,68 @@ void ValueEnumerator::organizeMetadata() {
   if (MDs.empty())
     return;
 
-  // Copy out the index information from MetadataMap in order to choose a new
-  // order.
-  SmallVector<MDIndex, 64> Order;
-  Order.reserve(MetadataMap.size());
-  for (const Metadata *MD : MDs)
-    Order.push_back(MetadataMap.lookup(MD));
+  // Partition module-level metadata (F == 0) in O(N) into the 4 type-order
+  // buckets while preserving original ID order (MDs is already in ID order).
+  // Collect function-local metadata (F != 0) with precomputed type order so
+  // sorting avoids pointer chases through MDs. MetadataMap is not mutated
+  // structurally below, so pointers into its entries remain valid.
+  struct GlobalMDEntry {
+    const Metadata *MD;
+    MDIndex *Entry;
+  };
+  SmallVector<GlobalMDEntry, 0> GlobalBuckets[4];
 
-  // Partition:
-  //   - by function, then
-  //   - by isa<MDString>
-  // and then sort by the original/current ID.  Since the IDs are guaranteed to
-  // be unique, the result of llvm::sort will be deterministic.  There's no need
-  // for std::stable_sort.
-  llvm::sort(Order, [this](MDIndex LHS, MDIndex RHS) {
-    return std::make_tuple(LHS.F, getMetadataTypeOrder(LHS.get(MDs)), LHS.ID) <
-           std::make_tuple(RHS.F, getMetadataTypeOrder(RHS.get(MDs)), RHS.ID);
-  });
+  struct FuncMDEntry {
+    unsigned F;
+    unsigned TypeOrder;
+    unsigned ID;
+    const Metadata *MD;
+    MDIndex *Entry;
+  };
+  SmallVector<FuncMDEntry, 64> FuncOrder;
 
-  // Rebuild MDs, index the metadata ranges for each function in FunctionMDs,
-  // and fix up MetadataMap.
-  std::vector<const Metadata *> OldMDs;
-  MDs.swap(OldMDs);
-  MDs.reserve(OldMDs.size());
-  for (unsigned I = 0, E = Order.size(); I != E && !Order[I].F; ++I) {
-    auto *MD = Order[I].get(OldMDs);
-    MDs.push_back(MD);
-    MetadataMap[MD].ID = I + 1;
-    if (isa<MDString>(MD))
-      ++NumMDStrings;
+  for (const Metadata *MD : MDs) {
+    auto It = MetadataMap.find(MD);
+    assert(It != MetadataMap.end() && "Metadata missing from MetadataMap");
+    MDIndex &Entry = It->second;
+    unsigned TypeOrder = getMetadataTypeOrder(MD);
+    assert(TypeOrder < std::size(GlobalBuckets) &&
+           "Unexpected metadata type order");
+    if (Entry.F == 0)
+      GlobalBuckets[TypeOrder].push_back({MD, &Entry});
+    else
+      FuncOrder.push_back({Entry.F, TypeOrder, Entry.ID, MD, &Entry});
+  }
+
+  // Rebuild MDs for module-level metadata and fix up MetadataMap IDs.
+  MDs.clear();
+  NumMDStrings = GlobalBuckets[0].size();
+  unsigned NextID = 0;
+  for (const auto &Bucket : GlobalBuckets) {
+    for (const GlobalMDEntry &Item : Bucket) {
+      MDs.push_back(Item.MD);
+      Item.Entry->ID = ++NextID;
+    }
   }
 
   // Return early if there's nothing for the functions.
-  if (MDs.size() == Order.size())
+  if (FuncOrder.empty())
     return;
+
+  // Partition function metadata by function, then type order, then original ID.
+  // Since IDs are unique, the sort is deterministic.
+  llvm::sort(FuncOrder, [](const FuncMDEntry &LHS, const FuncMDEntry &RHS) {
+    return std::tie(LHS.F, LHS.TypeOrder, LHS.ID) <
+           std::tie(RHS.F, RHS.TypeOrder, RHS.ID);
+  });
 
   // Build the function metadata ranges.
   MDRange R;
-  FunctionMDs.reserve(OldMDs.size());
+  FunctionMDs.reserve(FuncOrder.size());
   unsigned PrevF = 0;
-  for (unsigned I = MDs.size(), E = Order.size(), ID = MDs.size(); I != E;
-       ++I) {
-    unsigned F = Order[I].F;
+  unsigned ID = MDs.size();
+  for (const FuncMDEntry &Item : FuncOrder) {
+    unsigned F = Item.F;
     if (!PrevF) {
       PrevF = F;
     } else if (PrevF != F) {
@@ -943,10 +963,9 @@ void ValueEnumerator::organizeMetadata() {
       PrevF = F;
     }
 
-    auto *MD = Order[I].get(OldMDs);
-    FunctionMDs.push_back(MD);
-    MetadataMap[MD].ID = ++ID;
-    if (isa<MDString>(MD))
+    FunctionMDs.push_back(Item.MD);
+    Item.Entry->ID = ++ID;
+    if (Item.TypeOrder == 0)
       ++R.NumStrings;
   }
   R.Last = FunctionMDs.size();
