@@ -487,6 +487,12 @@ public:
                 {DbgOpStore.find(OpID).ID, LocationAndQuality()});
 
     llvm::sort(ValueToLoc, ValueToLocSort);
+    ValueToLoc.erase(llvm::unique(ValueToLoc,
+                                  [](const ValueLocPair &A,
+                                     const ValueLocPair &B) {
+                                    return A.first == B.first;
+                                  }),
+                     ValueToLoc.end());
     ActiveMLocs.reserve(VLocs.size());
     ActiveVLocs.reserve(VLocs.size());
 
@@ -1709,81 +1715,119 @@ bool InstrRefBasedLDV::transferDebugInstrRef(MachineInstr &MI,
 
   // Fetch the concrete DbgOps now, as we will need them later.
   SmallVector<DbgOp> DbgOps;
+  DbgOps.reserve(DbgOpIDs.size());
   for (DbgOpID OpID : DbgOpIDs) {
     DbgOps.push_back(DbgOpStore.find(OpID));
   }
 
-  // Pick a location for the machine value number, if such a location exists.
-  // (This information could be stored in TransferTracker to make it faster).
-  SmallDenseMap<ValueIDNum, TransferTracker::LocationAndQuality> FoundLocs;
-  SmallVector<ValueIDNum> ValuesToFind;
-  // Initialized the preferred-location map with illegal locations, to be
-  // filled in later.
-  for (const DbgOp &Op : DbgOps) {
-    if (!Op.IsConst)
-      if (FoundLocs.try_emplace(Op.ID).second)
-        ValuesToFind.push_back(Op.ID);
-  }
-
-  for (auto Location : MTracker->locations()) {
-    LocIdx CurL = Location.Idx;
-    ValueIDNum ID = MTracker->readMLoc(CurL);
-    auto ValueToFindIt = find(ValuesToFind, ID);
-    if (ValueToFindIt == ValuesToFind.end())
-      continue;
-    auto &Previous = FoundLocs.find(ID)->second;
-    // If this is the first location with that value, pick it. Otherwise,
-    // consider whether it's a "longer term" location.
-    std::optional<TransferTracker::LocationQuality> ReplacementQuality =
-        TTracker->getLocQualityIfBetter(CurL, Previous.getQuality());
-    if (ReplacementQuality) {
-      Previous = TransferTracker::LocationAndQuality(CurL, *ReplacementQuality);
-      if (Previous.isBest()) {
-        ValuesToFind.erase(ValueToFindIt);
-        if (ValuesToFind.empty())
+  SmallVector<ResolvedDbgOp> NewLocs;
+  if (DbgOps.size() == 1 && !DbgOps[0].IsConst) {
+    // Fast path for the common single non-constant operand case.
+    ValueIDNum TargetID = DbgOps[0].ID;
+    TransferTracker::LocationAndQuality BestLoc;
+    for (auto Location : MTracker->locations()) {
+      if (Location.Value != TargetID)
+        continue;
+      LocIdx CurL = Location.Idx;
+      std::optional<TransferTracker::LocationQuality> ReplacementQuality =
+          TTracker->getLocQualityIfBetter(CurL, BestLoc.getQuality());
+      if (ReplacementQuality) {
+        BestLoc =
+            TransferTracker::LocationAndQuality(CurL, *ReplacementQuality);
+        if (BestLoc.isBest())
           break;
       }
     }
-  }
 
-  SmallVector<ResolvedDbgOp> NewLocs;
-  for (const DbgOp &DbgOp : DbgOps) {
-    if (DbgOp.IsConst) {
-      NewLocs.push_back(DbgOp.MO);
-      continue;
-    }
-    LocIdx FoundLoc = FoundLocs.find(DbgOp.ID)->second.getLoc();
-    if (FoundLoc.isIllegal()) {
-      NewLocs.clear();
-      break;
-    }
-    NewLocs.push_back(FoundLoc);
-  }
-  // Tell transfer tracker that the variable value has changed.
-  TTracker->redefVar(MI, Properties, NewLocs);
+    LocIdx FoundLoc = BestLoc.getLoc();
+    if (!FoundLoc.isIllegal())
+      NewLocs.push_back(FoundLoc);
 
-  // If there were values with no location, but all such values are defined in
-  // later instructions in this block, this is a block-local use-before-def.
-  if (!DbgOps.empty() && NewLocs.empty()) {
-    bool IsValidUseBeforeDef = true;
-    uint64_t LastUseBeforeDef = 0;
-    for (auto ValueLoc : FoundLocs) {
-      ValueIDNum NewID = ValueLoc.first;
-      LocIdx FoundLoc = ValueLoc.second.getLoc();
-      if (!FoundLoc.isIllegal())
-        continue;
-      // If we have an value with no location that is not defined in this block,
-      // then it has no location in this block, leaving this value undefined.
-      if (NewID.getBlock() != CurBB || NewID.getInst() <= CurInst) {
-        IsValidUseBeforeDef = false;
-        break;
-      }
-      LastUseBeforeDef = std::max(LastUseBeforeDef, NewID.getInst());
-    }
-    if (IsValidUseBeforeDef) {
+    // Tell transfer tracker that the variable value has changed.
+    TTracker->redefVar(MI, Properties, NewLocs);
+
+    if (NewLocs.empty() && TargetID.getBlock() == CurBB &&
+        TargetID.getInst() > CurInst) {
       DebugVariableID VID = DVMap.insertDVID(V, MI.getDebugLoc().get());
       TTracker->addUseBeforeDef(VID, {MI.getDebugExpression(), false, true},
-                                DbgOps, LastUseBeforeDef);
+                                DbgOps, TargetID.getInst());
+    }
+  } else {
+    // Pick a location for the machine value number, if such a location exists.
+    // (This information could be stored in TransferTracker to make it faster).
+    SmallDenseMap<ValueIDNum, TransferTracker::LocationAndQuality> FoundLocs;
+    SmallVector<ValueIDNum> ValuesToFind;
+    // Initialized the preferred-location map with illegal locations, to be
+    // filled in later.
+    for (const DbgOp &Op : DbgOps) {
+      if (!Op.IsConst)
+        if (FoundLocs.try_emplace(Op.ID).second)
+          ValuesToFind.push_back(Op.ID);
+    }
+
+    if (!ValuesToFind.empty()) {
+      for (auto Location : MTracker->locations()) {
+        LocIdx CurL = Location.Idx;
+        ValueIDNum ID = Location.Value;
+        auto ValueToFindIt = find(ValuesToFind, ID);
+        if (ValueToFindIt == ValuesToFind.end())
+          continue;
+        auto &Previous = FoundLocs.find(ID)->second;
+        // If this is the first location with that value, pick it. Otherwise,
+        // consider whether it's a "longer term" location.
+        std::optional<TransferTracker::LocationQuality> ReplacementQuality =
+            TTracker->getLocQualityIfBetter(CurL, Previous.getQuality());
+        if (ReplacementQuality) {
+          Previous =
+              TransferTracker::LocationAndQuality(CurL, *ReplacementQuality);
+          if (Previous.isBest()) {
+            ValuesToFind.erase(ValueToFindIt);
+            if (ValuesToFind.empty())
+              break;
+          }
+        }
+      }
+    }
+
+    for (const DbgOp &DbgOp : DbgOps) {
+      if (DbgOp.IsConst) {
+        NewLocs.push_back(DbgOp.MO);
+        continue;
+      }
+      LocIdx FoundLoc = FoundLocs.find(DbgOp.ID)->second.getLoc();
+      if (FoundLoc.isIllegal()) {
+        NewLocs.clear();
+        break;
+      }
+      NewLocs.push_back(FoundLoc);
+    }
+    // Tell transfer tracker that the variable value has changed.
+    TTracker->redefVar(MI, Properties, NewLocs);
+
+    // If there were values with no location, but all such values are defined in
+    // later instructions in this block, this is a block-local use-before-def.
+    if (!DbgOps.empty() && NewLocs.empty()) {
+      bool IsValidUseBeforeDef = true;
+      uint64_t LastUseBeforeDef = 0;
+      for (auto ValueLoc : FoundLocs) {
+        ValueIDNum NewID = ValueLoc.first;
+        LocIdx FoundLoc = ValueLoc.second.getLoc();
+        if (!FoundLoc.isIllegal())
+          continue;
+        // If we have an value with no location that is not defined in this
+        // block, then it has no location in this block, leaving this value
+        // undefined.
+        if (NewID.getBlock() != CurBB || NewID.getInst() <= CurInst) {
+          IsValidUseBeforeDef = false;
+          break;
+        }
+        LastUseBeforeDef = std::max(LastUseBeforeDef, NewID.getInst());
+      }
+      if (IsValidUseBeforeDef) {
+        DebugVariableID VID = DVMap.insertDVID(V, MI.getDebugLoc().get());
+        TTracker->addUseBeforeDef(VID, {MI.getDebugExpression(), false, true},
+                                  DbgOps, LastUseBeforeDef);
+      }
     }
   }
 
@@ -1918,7 +1962,6 @@ void InstrRefBasedLDV::transferRegisterDef(MachineInstr &MI) {
   // Max out the number of statically allocated elements in `DeadRegs`, as this
   // prevents fallback to std::set::count() operations.
   SmallSet<uint32_t, 32> DeadRegs;
-  SmallVector<const uint32_t *, 4> RegMasks;
   SmallVector<const MachineOperand *, 4> RegMaskPtrs;
   for (const MachineOperand &MO : MI.operands()) {
     // Determine whether the operand is a register def.
@@ -1929,31 +1972,38 @@ void InstrRefBasedLDV::transferRegisterDef(MachineInstr &MI) {
         // FIXME: Can we break out of this loop early if no insertion occurs?
         DeadRegs.insert((*RAI).id());
     } else if (MO.isRegMask()) {
-      RegMasks.push_back(MO.getRegMask());
       RegMaskPtrs.push_back(&MO);
     }
   }
 
-  // Tell MLocTracker about all definitions, of regmasks and otherwise.
-  for (uint32_t DeadReg : DeadRegs)
-    MTracker->defReg(DeadReg, CurBB, CurInst);
+  // Tell MLocTracker about all definitions, of regmasks and otherwise. Record
+  // which of the defined locations hold variable values, in DeadRegs order, so
+  // that TTracker sees clobbers in the same order as before.
+  bool TrackClobbers = TTracker && !TTracker->ActiveMLocs.empty();
+  SmallVector<LocIdx, 8> ClobberedLocs;
+  for (uint32_t DeadReg : DeadRegs) {
+    LocIdx Loc = MTracker->defReg(DeadReg, CurBB, CurInst);
+    if (TrackClobbers && TTracker->ActiveMLocs.contains(Loc))
+      ClobberedLocs.push_back(Loc);
+  }
 
   for (const auto *MO : RegMaskPtrs)
     MTracker->writeRegMask(MO, CurBB, CurInst);
 
   // If this instruction writes to a spill slot, def that slot.
+  std::optional<SpillLocationNo> FoldedSpillNo;
   if (hasFoldedStackStore(MI)) {
-    if (std::optional<SpillLocationNo> SpillNo =
-            extractSpillBaseRegAndOffset(MI)) {
+    FoldedSpillNo = extractSpillBaseRegAndOffset(MI);
+    if (FoldedSpillNo) {
       for (unsigned int I = 0; I < MTracker->NumSlotIdxes; ++I) {
-        unsigned SpillID = MTracker->getSpillIDWithIdx(*SpillNo, I);
+        unsigned SpillID = MTracker->getSpillIDWithIdx(*FoldedSpillNo, I);
         LocIdx L = MTracker->getSpillMLoc(SpillID);
         MTracker->setMLoc(L, ValueIDNum(CurBB, CurInst, L));
       }
     }
   }
 
-  if (!TTracker)
+  if (!TrackClobbers)
     return;
 
   // When committing variable values to locations: tell transfer tracker that
@@ -1961,10 +2011,8 @@ void InstrRefBasedLDV::transferRegisterDef(MachineInstr &MI) {
   // different location.
 
   // Inform TTracker about any direct clobbers.
-  for (MCRegister DeadReg : DeadRegs) {
-    LocIdx Loc = MTracker->lookupOrTrackRegister(MTracker->getLocID(DeadReg));
+  for (LocIdx Loc : ClobberedLocs)
     TTracker->clobberMloc(Loc, MI.getIterator(), false);
-  }
 
   // Look for any clobbers performed by a register mask. Only test locations
   // that are actually being tracked.
@@ -1985,14 +2033,11 @@ void InstrRefBasedLDV::transferRegisterDef(MachineInstr &MI) {
   }
 
   // Tell TTracker about any folded stack store.
-  if (hasFoldedStackStore(MI)) {
-    if (std::optional<SpillLocationNo> SpillNo =
-            extractSpillBaseRegAndOffset(MI)) {
-      for (unsigned int I = 0; I < MTracker->NumSlotIdxes; ++I) {
-        unsigned SpillID = MTracker->getSpillIDWithIdx(*SpillNo, I);
-        LocIdx L = MTracker->getSpillMLoc(SpillID);
-        TTracker->clobberMloc(L, MI.getIterator(), true);
-      }
+  if (FoldedSpillNo) {
+    for (unsigned int I = 0; I < MTracker->NumSlotIdxes; ++I) {
+      unsigned SpillID = MTracker->getSpillIDWithIdx(*FoldedSpillNo, I);
+      LocIdx L = MTracker->getSpillMLoc(SpillID);
+      TTracker->clobberMloc(L, MI.getIterator(), true);
     }
   }
 }
