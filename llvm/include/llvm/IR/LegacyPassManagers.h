@@ -181,6 +181,9 @@ public:
   /// Collect passes whose last user is P
   void collectLastUses(SmallVectorImpl<Pass *> &LastUses, Pass *P);
 
+  /// Monotonically incremented whenever last-user relationships are updated.
+  uint64_t getLastUserEpoch() const { return LastUserEpoch; }
+
   /// Find the pass that implements Analysis AID. Search immutable
   /// passes and all pass managers. If desired pass is not found
   /// then return NULL.
@@ -235,6 +238,9 @@ private:
   // Map to keep track of passes that are last used by a pass.
   // This is kept in sync with LastUser.
   DenseMap<Pass *, SmallPtrSet<Pass *, 8> > InversedLastUser;
+
+  /// Incremented whenever setLastUser() updates InversedLastUser.
+  uint64_t LastUserEpoch = 0;
 
   /// Immutable passes are managed by top level manager.
   SmallVector<ImmutablePass *, 16> ImmutablePasses;
@@ -429,6 +435,18 @@ protected:
   /// or higher is specified.
   bool isPassDebuggingExecutionsOrMore() const;
 
+  /// Remove Analysis that is not preserved by the pass using a pre-fetched
+  /// AnalysisUsage.
+  void removeNotPreservedAnalysis(Pass *P, const AnalysisUsage &AnUsage);
+
+  /// Free a precomputed list of dead passes whose last user is P.
+  void freeDeadPasses(Pass *P, ArrayRef<Pass *> DeadPasses, StringRef Msg,
+                      enum PassDebuggingString DBG_STR);
+
+  /// Populate P's AnalysisImpls using a pre-fetched AnalysisUsage. Returns
+  /// true if every required analysis resolved to a non-null pass instance.
+  bool initializeAnalysisImpl(Pass *P, const AnalysisUsage &AnUsage);
+
 private:
   void dumpAnalysisUsage(StringRef Msg, const Pass *P,
                          const AnalysisUsage::VectorType &Set) const;
@@ -506,6 +524,20 @@ public:
   PassManagerType getPassManagerType() const override {
     return PMT_FunctionPassManager;
   }
+
+private:
+  // Cached per-pass metadata populated lazily across functions. Invalidated
+  // whenever PMTopLevelManager::getLastUserEpoch() changes; ResolverClearEpoch
+  // detects external or cleanup()-driven clearAnalysisImpls() calls.
+  struct CachedPassInfo {
+    const AnalysisUsage *AnUsage = nullptr;
+    SmallVector<Pass *, 4> LastUses;
+    uint64_t ResolverClearEpoch = 0;
+    bool LastUsesComputed = false;
+    bool AllRequiredInitialized = false;
+  };
+  SmallVector<CachedPassInfo, 0> CachedPasses;
+  uint64_t CachedLastUserEpoch = 0;
 };
 }
 
