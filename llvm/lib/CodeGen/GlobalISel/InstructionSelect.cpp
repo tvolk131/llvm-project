@@ -10,6 +10,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/CodeGen/GlobalISel/InstructionSelect.h"
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SetVector.h"
@@ -202,7 +203,7 @@ bool InstructionSelectImpl::selectMachineFunction(MachineFunction &MF) {
   const size_t NumBlocks = MF.size();
 #endif
   // Keep track of selected blocks, so we can delete unreachable ones later.
-  DenseSet<MachineBasicBlock *> SelectedBlocks;
+  BitVector SelectedBlocks(MF.getNumBlockIDs());
 
   {
     // Observe IR insertions and removals during selection.
@@ -218,7 +219,7 @@ bool InstructionSelectImpl::selectMachineFunction(MachineFunction &MF) {
 
     for (MachineBasicBlock *MBB : post_order(&MF)) {
       ISel->CurMBB = MBB;
-      SelectedBlocks.insert(MBB);
+      SelectedBlocks.set(MBB->getNumber());
 
       // Select instructions in reverse block order.
       MIIMaintainer.MII = MBB->rbegin();
@@ -239,11 +240,17 @@ bool InstructionSelectImpl::selectMachineFunction(MachineFunction &MF) {
     }
   }
 
+  // Ensure SelectedBlocks covers any blocks created during selection so the
+  // check below falls through to the NumBlocks diagnostic instead of asserting.
+  SelectedBlocks.resize(MF.getNumBlockIDs());
+
+  bool HasCalls = false;
+  bool HasInlineAsm = false;
   for (MachineBasicBlock &MBB : MF) {
     if (MBB.empty())
       continue;
 
-    if (!SelectedBlocks.contains(&MBB)) {
+    if (!SelectedBlocks.test(MBB.getNumber())) {
       // This is an unreachable block and therefore hasn't been selected, since
       // the main selection loop above uses a postorder block traversal.
       // We delete all the instructions in this block since it's unreachable.
@@ -252,25 +259,32 @@ bool InstructionSelectImpl::selectMachineFunction(MachineFunction &MF) {
       // still being referenced by a phi somewhere.
       continue;
     }
-    // Try to find redundant copies b/w vregs of the same register class.
+    // Try to find redundant copies b/w vregs of the same register class, and
+    // track whether the function contains any calls or inline asm.
     for (auto MII = MBB.rbegin(), End = MBB.rend(); MII != End;) {
       MachineInstr &MI = *MII;
       ++MII;
 
-      if (MI.getOpcode() != TargetOpcode::COPY)
+      if (MI.getOpcode() == TargetOpcode::COPY) {
+        Register SrcReg = MI.getOperand(1).getReg();
+        Register DstReg = MI.getOperand(0).getReg();
+        unsigned SrcSubIdx = MI.getOperand(1).getSubReg();
+        if (SrcReg.isVirtual() && DstReg.isVirtual() && !SrcSubIdx) {
+          const TargetRegisterClass *SrcRC = MRI.getRegClass(SrcReg);
+          const TargetRegisterClass *DstRC = MRI.getRegClass(DstReg);
+          if (SrcRC == DstRC) {
+            MRI.replaceRegWith(DstReg, SrcReg);
+            MI.eraseFromParent();
+          }
+        }
         continue;
-      Register SrcReg = MI.getOperand(1).getReg();
-      Register DstReg = MI.getOperand(0).getReg();
-      unsigned SrcSubIdx = MI.getOperand(1).getSubReg();
-      if (!SrcReg.isVirtual() || !DstReg.isVirtual() || SrcSubIdx)
-        continue;
-
-      const TargetRegisterClass *SrcRC = MRI.getRegClass(SrcReg);
-      const TargetRegisterClass *DstRC = MRI.getRegClass(DstReg);
-      if (SrcRC == DstRC) {
-        MRI.replaceRegWith(DstReg, SrcReg);
-        MI.eraseFromParent();
       }
+
+      if (!HasCalls &&
+          ((MI.isCall() && !MI.isReturn()) || MI.isStackAligningInlineAsm()))
+        HasCalls = true;
+      if (!HasInlineAsm && MI.isInlineAsm())
+        HasInlineAsm = true;
     }
   }
 
@@ -329,18 +343,10 @@ bool InstructionSelectImpl::selectMachineFunction(MachineFunction &MF) {
 
   // Determine if there are any calls in this machine function. Ported from
   // SelectionDAG.
-  MachineFrameInfo &MFI = MF.getFrameInfo();
-  for (const auto &MBB : MF) {
-    if (MFI.hasCalls() && MF.hasInlineAsm())
-      break;
-
-    for (const auto &MI : MBB) {
-      if ((MI.isCall() && !MI.isReturn()) || MI.isStackAligningInlineAsm())
-        MFI.setHasCalls(true);
-      if (MI.isInlineAsm())
-        MF.setHasInlineAsm(true);
-    }
-  }
+  if (HasCalls)
+    MF.getFrameInfo().setHasCalls(true);
+  if (HasInlineAsm)
+    MF.setHasInlineAsm(true);
 
   auto &TLI = *MF.getSubtarget().getTargetLowering();
   TLI.finalizeLowering(MF);
