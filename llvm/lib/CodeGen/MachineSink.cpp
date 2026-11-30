@@ -792,24 +792,26 @@ bool MachineSinking::run(MachineFunction &MF) {
       MadeChange |= ProcessBlock(MBB);
 
     // If we have anything we marked as toSplit, split it now.
-    MachineDomTreeUpdater MDTU(DT, PDT,
-                               MachineDomTreeUpdater::UpdateStrategy::Lazy);
-    for (const auto &Pair : ToSplit) {
-      auto NewSucc = Pair.first->SplitCriticalEdge(
-          Pair.second, {/*LIS=*/nullptr, /*SI=*/nullptr, MLI}, &MDTU);
-      if (NewSucc != nullptr) {
-        LLVM_DEBUG(dbgs() << " *** Splitting critical edge: "
-                          << printMBBReference(*Pair.first) << " -- "
-                          << printMBBReference(*NewSucc) << " -- "
-                          << printMBBReference(*Pair.second) << '\n');
-        if (MBFI)
-          MBFI->onEdgeSplit(*Pair.first, *NewSucc, *MBPI);
+    if (!ToSplit.empty()) {
+      MachineDomTreeUpdater MDTU(DT, PDT,
+                                 MachineDomTreeUpdater::UpdateStrategy::Lazy);
+      for (const auto &Pair : ToSplit) {
+        auto NewSucc = Pair.first->SplitCriticalEdge(
+            Pair.second, {/*LIS=*/nullptr, /*SI=*/nullptr, MLI}, &MDTU);
+        if (NewSucc != nullptr) {
+          LLVM_DEBUG(dbgs() << " *** Splitting critical edge: "
+                            << printMBBReference(*Pair.first) << " -- "
+                            << printMBBReference(*NewSucc) << " -- "
+                            << printMBBReference(*Pair.second) << '\n');
+          if (MBFI)
+            MBFI->onEdgeSplit(*Pair.first, *NewSucc, *MBPI);
 
-        MadeChange = true;
-        ++NumSplit;
-        CI->splitCriticalEdge(Pair.first, Pair.second, NewSucc);
-      } else
-        LLVM_DEBUG(dbgs() << " *** Not legal to break critical edge\n");
+          MadeChange = true;
+          ++NumSplit;
+          CI->splitCriticalEdge(Pair.first, Pair.second, NewSucc);
+        } else
+          LLVM_DEBUG(dbgs() << " *** Not legal to break critical edge\n");
+      }
     }
     // If this iteration over the code changed anything, keep iterating.
     if (!MadeChange)
@@ -817,7 +819,7 @@ bool MachineSinking::run(MachineFunction &MF) {
     EverMadeChange = true;
   }
 
-  if (Opts.sink_insts_to_avoid_spills) {
+  if (Opts.sink_insts_to_avoid_spills && !CI->toplevel_cycles().empty()) {
     SmallVector<CycleRef, 8> Cycles(CI->toplevel_cycles());
     SchedModel.init(STI);
     bool HasHighPressure;
@@ -899,6 +901,7 @@ bool MachineSinking::ProcessBlock(MachineBasicBlock &MBB) {
 
   // Cache all successors, sorted by frequency info and cycle depth.
   AllSuccsCache AllSuccessors;
+  const bool HasMultipleSuccs = MBB.succ_size() > 1;
 
   // Walk the basic block bottom-up.  Remember if we saw a store.
   MachineBasicBlock::iterator I = MBB.end();
@@ -914,7 +917,7 @@ bool MachineSinking::ProcessBlock(MachineBasicBlock &MBB) {
       --I;
 
     if (MI.isDebugOrPseudoInstr() || MI.isFakeUse()) {
-      if (MI.isDebugValue())
+      if (HasMultipleSuccs && MI.isDebugValue())
         ProcessDbgInst(MI);
       continue;
     }
@@ -925,7 +928,7 @@ bool MachineSinking::ProcessBlock(MachineBasicBlock &MBB) {
     }
 
     // Can't sink anything out of a block that has less than two successors.
-    if (MBB.succ_size() <= 1)
+    if (!HasMultipleSuccs)
       continue;
 
     if (PerformTrivialForwardCoalescing(MI, &MBB)) {
@@ -955,15 +958,13 @@ void MachineSinking::ProcessDbgInst(MachineInstr &MI) {
 
   DebugVariable Var(MI.getDebugVariable(), MI.getDebugExpression(),
                     MI.getDebugLoc()->getInlinedAt());
-  bool SeenBefore = SeenDbgVars.contains(Var);
+  // Record the variable for any DBG_VALUE, to avoid re-ordering any of them.
+  bool SeenBefore = !SeenDbgVars.insert(Var).second;
 
   for (MachineOperand &MO : MI.debug_operands()) {
     if (MO.isReg() && MO.getReg().isVirtual())
       SeenDbgUsers[MO.getReg()].push_back(SeenDbgUser(&MI, SeenBefore));
   }
-
-  // Record the variable for any DBG_VALUE, to avoid re-ordering any of them.
-  SeenDbgVars.insert(Var);
 }
 
 bool MachineSinking::isWorthBreakingCriticalEdge(
