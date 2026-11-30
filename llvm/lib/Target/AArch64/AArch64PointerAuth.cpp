@@ -501,6 +501,23 @@ unsigned llvm::AArch64PAuth::getCheckerSizeInBytes(AuthCheckMethod Method) {
 }
 
 bool AArch64PointerAuthImpl::run(MachineFunction &MF) {
+  const auto *FI = MF.getInfo<AArch64FunctionInfo>();
+  assert(FI && "FI can't be null");
+  // PAUTH_* pseudos are only created (PEI, pac-ret+leaf, MachineOutliner)
+  // when return-address signing is enabled, and hardening requires
+  // shouldSignReturnAddress().
+  if (FI->getSignReturnAddressCondition() == SignReturnAddress::None) {
+#ifndef NDEBUG
+    for (const MachineBasicBlock &MBB : MF)
+      for (const MachineInstr &MI : MBB)
+        assert(MI.getOpcode() != AArch64::PAUTH_PROLOGUE &&
+               MI.getOpcode() != AArch64::PAUTH_EPILOGUE &&
+               MI.getOpcode() != AArch64::PAUTH_EPILOGUE_ENTRY_SP &&
+               "Unexpected PAUTH_* pseudo when return-address signing is off");
+#endif
+    return false;
+  }
+
   Subtarget = &MF.getSubtarget<AArch64Subtarget>();
   TII = Subtarget->getInstrInfo();
 
