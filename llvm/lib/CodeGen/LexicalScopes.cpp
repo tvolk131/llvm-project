@@ -48,6 +48,7 @@ void LexicalScopes::resetFunction() {
   InlinedLexicalScopeMap.clear();
   AbstractScopesList.clear();
   DominatedBlocks.clear();
+  ScopeAllocator.DestroyAll();
 }
 
 void LexicalScopes::scanFunction(const MachineFunction &Fn) {
@@ -86,8 +87,11 @@ void LexicalScopes::extractLexicalScopes(
         continue;
       }
 
-      // If scope has not changed then skip this instruction.
-      if (MIDL == PrevDL) {
+      // If scope and inlined-at location have not changed then skip this
+      // instruction.
+      if (MIDL == PrevDL ||
+          (PrevDL && MIDL->getScope() == PrevDL->getScope() &&
+           MIDL->getInlinedAt() == PrevDL->getInlinedAt())) {
         PrevMI = &MInsn;
         continue;
       }
@@ -126,10 +130,8 @@ LexicalScope *LexicalScopes::findLexicalScope(const DILocation *DL) {
   // isn't what we care about in this case.
   Scope = Scope->getNonLexicalBlockFileScope();
 
-  if (auto *IA = DL->getInlinedAt()) {
-    auto I = InlinedLexicalScopeMap.find(std::make_pair(Scope, IA));
-    return I != InlinedLexicalScopeMap.end() ? &I->second : nullptr;
-  }
+  if (auto *IA = DL->getInlinedAt())
+    return InlinedLexicalScopeMap.lookup(std::make_pair(Scope, IA));
   return findLexicalScope(Scope);
 }
 
@@ -138,6 +140,13 @@ LexicalScope *LexicalScopes::findLexicalScope(const DILocation *DL) {
 LexicalScope *LexicalScopes::getOrCreateLexicalScope(const DILocalScope *Scope,
                                                      const DILocation *IA) {
   if (IA) {
+    assert(Scope && "Invalid Scope encoding!");
+    Scope = Scope->getNonLexicalBlockFileScope();
+    // An entry in InlinedLexicalScopeMap implies skipUnit() was false and
+    // getOrCreateAbstractScope() already created its abstract scope chain.
+    if (LexicalScope *S =
+            InlinedLexicalScopeMap.lookup(std::make_pair(Scope, IA)))
+      return S;
     // Skip scopes inlined from a NoDebug compile unit.
     if (skipUnit(Scope->getSubprogram()->getUnit()))
       return getOrCreateLexicalScope(IA);
@@ -156,26 +165,24 @@ LexicalScopes::getOrCreateRegularScope(const DILocalScope *Scope) {
   assert(Scope && "Invalid Scope encoding!");
   Scope = Scope->getNonLexicalBlockFileScope();
 
-  auto I = LexicalScopeMap.find(Scope);
-  if (I != LexicalScopeMap.end())
-    return &I->second;
+  if (LexicalScope *S = LexicalScopeMap.lookup(Scope))
+    return S;
 
   // FIXME: Should the following dyn_cast be DILexicalBlock?
   LexicalScope *Parent = nullptr;
   if (auto *Block = dyn_cast<DILexicalBlockBase>(Scope))
     Parent = getOrCreateLexicalScope(Block->getScope());
-  I = LexicalScopeMap.emplace(std::piecewise_construct,
-                              std::forward_as_tuple(Scope),
-                              std::forward_as_tuple(Parent, Scope, nullptr,
-                                                    false)).first;
+  LexicalScope *S = new (ScopeAllocator.Allocate())
+      LexicalScope(Parent, Scope, nullptr, false);
+  LexicalScopeMap[Scope] = S;
 
   if (!Parent) {
     assert(cast<DISubprogram>(Scope)->describes(&MF->getFunction()));
     assert(!CurrentFnLexicalScope);
-    CurrentFnLexicalScope = &I->second;
+    CurrentFnLexicalScope = S;
   }
 
-  return &I->second;
+  return S;
 }
 
 /// getOrCreateInlinedScope - Find or create an inlined lexical scope.
@@ -185,9 +192,8 @@ LexicalScopes::getOrCreateInlinedScope(const DILocalScope *Scope,
   assert(Scope && "Invalid Scope encoding!");
   Scope = Scope->getNonLexicalBlockFileScope();
   std::pair<const DILocalScope *, const DILocation *> P(Scope, InlinedAt);
-  auto I = InlinedLexicalScopeMap.find(P);
-  if (I != InlinedLexicalScopeMap.end())
-    return &I->second;
+  if (LexicalScope *S = InlinedLexicalScopeMap.lookup(P))
+    return S;
 
   LexicalScope *Parent;
   if (auto *Block = dyn_cast<DILexicalBlockBase>(Scope))
@@ -195,11 +201,10 @@ LexicalScopes::getOrCreateInlinedScope(const DILocalScope *Scope,
   else
     Parent = getOrCreateLexicalScope(InlinedAt);
 
-  I = InlinedLexicalScopeMap
-          .emplace(std::piecewise_construct, std::forward_as_tuple(P),
-                   std::forward_as_tuple(Parent, Scope, InlinedAt, false))
-          .first;
-  return &I->second;
+  LexicalScope *S = new (ScopeAllocator.Allocate())
+      LexicalScope(Parent, Scope, InlinedAt, false);
+  InlinedLexicalScopeMap[P] = S;
+  return S;
 }
 
 /// getOrCreateAbstractScope - Find or create an abstract lexical scope.
@@ -207,22 +212,20 @@ LexicalScope *
 LexicalScopes::getOrCreateAbstractScope(const DILocalScope *Scope) {
   assert(Scope && "Invalid Scope encoding!");
   Scope = Scope->getNonLexicalBlockFileScope();
-  auto I = AbstractScopeMap.find(Scope);
-  if (I != AbstractScopeMap.end())
-    return &I->second;
+  if (LexicalScope *S = AbstractScopeMap.lookup(Scope))
+    return S;
 
   // FIXME: Should the following isa be DILexicalBlock?
   LexicalScope *Parent = nullptr;
   if (auto *Block = dyn_cast<DILexicalBlockBase>(Scope))
     Parent = getOrCreateAbstractScope(Block->getScope());
 
-  I = AbstractScopeMap.emplace(std::piecewise_construct,
-                               std::forward_as_tuple(Scope),
-                               std::forward_as_tuple(Parent, Scope,
-                                                     nullptr, true)).first;
+  LexicalScope *S = new (ScopeAllocator.Allocate())
+      LexicalScope(Parent, Scope, nullptr, true);
+  AbstractScopeMap[Scope] = S;
   if (isa<DISubprogram>(Scope))
-    AbstractScopesList.push_back(&I->second);
-  return &I->second;
+    AbstractScopesList.push_back(S);
+  return S;
 }
 
 /// constructScopeNest - Traverse the Scope tree depth-first, storing

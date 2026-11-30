@@ -21,9 +21,9 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/DebugInfoMetadata.h"
+#include "llvm/Support/Allocator.h"
 #include "llvm/Support/Compiler.h"
 #include <cassert>
-#include <unordered_map>
 #include <utility>
 
 namespace llvm {
@@ -183,20 +183,17 @@ public:
 
   /// Find an abstract scope or return null.
   LexicalScope *findAbstractScope(const DILocalScope *N) {
-    auto I = AbstractScopeMap.find(N);
-    return I != AbstractScopeMap.end() ? &I->second : nullptr;
+    return AbstractScopeMap.lookup(N);
   }
 
   /// Find an inlined scope for the given scope/inlined-at.
   LexicalScope *findInlinedScope(const DILocalScope *N, const DILocation *IA) {
-    auto I = InlinedLexicalScopeMap.find(std::make_pair(N, IA));
-    return I != InlinedLexicalScopeMap.end() ? &I->second : nullptr;
+    return InlinedLexicalScopeMap.lookup(std::make_pair(N, IA));
   }
 
   /// Find regular lexical scope or return null.
   LexicalScope *findLexicalScope(const DILocalScope *N) {
-    auto I = LexicalScopeMap.find(N);
-    return I != LexicalScopeMap.end() ? &I->second : nullptr;
+    return LexicalScopeMap.lookup(N);
   }
 
   /// Find or create an abstract lexical scope.
@@ -230,19 +227,19 @@ private:
 
   const MachineFunction *MF = nullptr;
 
+  /// Allocator for LexicalScope instances so pointers remain stable across
+  /// map growth.
+  SpecificBumpPtrAllocator<LexicalScope> ScopeAllocator;
+
   /// Tracks the scopes in the current function.
-  // Use an unordered_map to ensure value pointer validity over insertion.
-  std::unordered_map<const DILocalScope *, LexicalScope> LexicalScopeMap;
+  DenseMap<const DILocalScope *, LexicalScope *> LexicalScopeMap;
 
   /// Tracks inlined function scopes in current function.
-  std::unordered_map<std::pair<const DILocalScope *, const DILocation *>,
-                     LexicalScope,
-                     pair_hash<const DILocalScope *, const DILocation *>>
+  DenseMap<std::pair<const DILocalScope *, const DILocation *>, LexicalScope *>
       InlinedLexicalScopeMap;
 
-  /// These scopes are  not included LexicalScopeMap.
-  // Use an unordered_map to ensure value pointer validity over insertion.
-  std::unordered_map<const DILocalScope *, LexicalScope> AbstractScopeMap;
+  /// These scopes are not included in LexicalScopeMap.
+  DenseMap<const DILocalScope *, LexicalScope *> AbstractScopeMap;
 
   /// Tracks abstract scopes constructed while processing a function.
   SmallVector<LexicalScope *, 4> AbstractScopesList;
