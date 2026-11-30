@@ -1187,12 +1187,12 @@ private:
 
   /// Blocks which are artificial, i.e. blocks which exclusively contain
   /// instructions without DebugLocs, or with line 0 locations.
-  SmallPtrSet<MachineBasicBlock *, 16> ArtificialBlocks;
+  SmallVector<MachineBasicBlock *, 16> ArtificialBlocks;
+  BitVector ArtificialBlockNums;
 
   // Mapping of blocks to and from their RPOT order.
   SmallVector<MachineBasicBlock *> OrderToBB;
-  DenseMap<const MachineBasicBlock *, unsigned int> BBToOrder;
-  DenseMap<unsigned, unsigned> BBNumToRPO;
+  SmallVector<unsigned int> BBToOrder;
 
   /// Pair of MachineInstr, and its 1-based offset into the containing block.
   using InstAndNum = std::pair<const MachineInstr *, unsigned>;

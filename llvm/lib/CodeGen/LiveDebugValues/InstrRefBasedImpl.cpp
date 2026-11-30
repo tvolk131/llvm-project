@@ -2472,16 +2472,8 @@ bool InstrRefBasedLDV::mlocJoin(
   // as its predecessors. If a PHI is placed, test to see whether it's now a
   // redundant PHI that we can eliminate.
 
-  SmallVector<const MachineBasicBlock *, 8> BlockOrders(MBB.predecessors());
-
-  // Visit predecessors in RPOT order.
-  auto Cmp = [&](const MachineBasicBlock *A, const MachineBasicBlock *B) {
-    return BBToOrder.find(A)->second < BBToOrder.find(B)->second;
-  };
-  llvm::sort(BlockOrders, Cmp);
-
   // Skip entry block.
-  if (BlockOrders.size() == 0) {
+  if (MBB.pred_empty()) {
     // FIXME: We don't use assert here to prevent instr-ref-unreachable.mir
     // failing.
     LLVM_DEBUG(if (!MBB.isEntryBlock()) dbgs()
@@ -2490,6 +2482,14 @@ bool InstrRefBasedLDV::mlocJoin(
                   "bound access to VarLocs\n");
     return false;
   }
+
+  SmallVector<const MachineBasicBlock *, 8> BlockOrders(MBB.predecessors());
+
+  // Visit predecessors in RPOT order.
+  auto Cmp = [&](const MachineBasicBlock *A, const MachineBasicBlock *B) {
+    return BBToOrder[A->getNumber()] < BBToOrder[B->getNumber()];
+  };
+  llvm::sort(BlockOrders, Cmp);
 
   // Step through all machine locations, look at each predecessor and test
   // whether we can eliminate redundant PHIs.
@@ -2711,7 +2711,7 @@ void InstrRefBasedLDV::buildMLocValueMap(
   // Initialize worklist with every block to be visited. Also produce list of
   // all blocks.
   SmallPtrSet<MachineBasicBlock *, 32> AllBlocks;
-  for (unsigned int I = 0; I < BBToOrder.size(); ++I) {
+  for (unsigned int I = 0; I < OrderToBB.size(); ++I) {
     Worklist.push(I);
     OnWorklist.insert(OrderToBB[I]);
     AllBlocks.insert(OrderToBB[I]);
@@ -2798,10 +2798,11 @@ void InstrRefBasedLDV::buildMLocValueMap(
       // All successors should be visited: put any back-edges on the pending
       // list for the next pass-through, and any other successors to be
       // visited this pass, if they're not going to be already.
+      unsigned CurOrder = BBToOrder[CurBB];
       for (auto *s : MBB->successors()) {
         // Does branching to this successor represent a back-edge?
-        unsigned Order = BBToOrder[s];
-        if (Order > BBToOrder[MBB]) {
+        unsigned Order = BBToOrder[s->getNumber()];
+        if (Order > CurOrder) {
           // No: visit it during this dataflow iteration.
           if (OnWorklist.insert(s).second)
             Worklist.push(Order);
@@ -2999,16 +3000,19 @@ bool InstrRefBasedLDV::vlocJoin(
   LLVM_DEBUG(dbgs() << "join MBB: " << MBB.getNumber() << "\n");
   bool Changed = false;
 
+  if (MBB.pred_empty())
+    return false;
+
   // Order predecessors by RPOT order, for exploring them in that order.
   SmallVector<MachineBasicBlock *, 8> BlockOrders(MBB.predecessors());
 
   auto Cmp = [&](MachineBasicBlock *A, MachineBasicBlock *B) {
-    return BBToOrder[A] < BBToOrder[B];
+    return BBToOrder[A->getNumber()] < BBToOrder[B->getNumber()];
   };
 
   llvm::sort(BlockOrders, Cmp);
 
-  unsigned CurBlockRPONum = BBToOrder[&MBB];
+  unsigned CurBlockRPONum = BBToOrder[MBB.getNumber()];
 
   // Collect all the incoming DbgValues for this variable, from predecessor
   // live-out values.
@@ -3028,7 +3032,7 @@ bool InstrRefBasedLDV::vlocJoin(
 
     // Keep track of where back-edges begin in the Values vector. Relies on
     // BlockOrders being sorted by RPO.
-    unsigned ThisBBRPONum = BBToOrder[p];
+    unsigned ThisBBRPONum = BBToOrder[p->getNumber()];
     if (ThisBBRPONum < CurBlockRPONum)
       ++BackEdgesStart;
 
@@ -3118,8 +3122,19 @@ void InstrRefBasedLDV::getBlocksForScope(
   // lets allow it for now for the sake of coverage.
   BlocksToExplore.insert_range(AssignBlocks);
 
+  if (ArtificialBlocks.empty())
+    return;
+
   // Storage for artificial blocks we intend to add to BlocksToExplore.
   DenseSet<const MachineBasicBlock *> ToAdd;
+
+  // Depth-first-search state: each node is a block and which successor
+  // we're currently exploring.
+  SmallVector<
+      std::pair<const MachineBasicBlock *,
+                MachineBasicBlock::const_succ_iterator>,
+      8>
+      DFS;
 
   // To avoid needlessly dropping large volumes of variable locations, propagate
   // variables through aritifical blocks, i.e. those that don't have any
@@ -3127,21 +3142,14 @@ void InstrRefBasedLDV::getBlocksForScope(
   // LiveDebugValues, this means exploring all artificial successors too.
   // Perform a depth-first-search to enumerate those blocks.
   for (const auto *MBB : BlocksToExplore) {
-    // Depth-first-search state: each node is a block and which successor
-    // we're currently exploring.
-    SmallVector<std::pair<const MachineBasicBlock *,
-                          MachineBasicBlock::const_succ_iterator>,
-                8>
-        DFS;
-
     // Find any artificial successors not already tracked.
     for (auto *succ : MBB->successors()) {
+      if (!ArtificialBlockNums.test(succ->getNumber()))
+        continue;
       if (BlocksToExplore.count(succ))
         continue;
-      if (!ArtificialBlocks.count(succ))
-        continue;
-      ToAdd.insert(succ);
-      DFS.push_back({succ, succ->succ_begin()});
+      if (ToAdd.insert(succ).second)
+        DFS.push_back({succ, succ->succ_begin()});
     }
 
     // Search all those blocks, depth first.
@@ -3156,15 +3164,16 @@ void InstrRefBasedLDV::getBlocksForScope(
 
       // If the current successor is artificial and unexplored, descend into
       // it.
-      if (!ToAdd.count(*CurSucc) && ArtificialBlocks.count(*CurSucc)) {
-        ToAdd.insert(*CurSucc);
-        DFS.push_back({*CurSucc, (*CurSucc)->succ_begin()});
+      const MachineBasicBlock *Succ = *CurSucc;
+      if (ArtificialBlockNums.test(Succ->getNumber()) &&
+          ToAdd.insert(Succ).second) {
+        DFS.push_back({Succ, Succ->succ_begin()});
         continue;
       }
 
       ++CurSucc;
     }
-  };
+  }
 
   BlocksToExplore.insert_range(ToAdd);
 }
@@ -3179,17 +3188,9 @@ void InstrRefBasedLDV::buildVLocValueMap(
   // LexicalScope at a time. Pick out a set of blocks and variables that are
   // to have their value assignments solved, then run our dataflow algorithm
   // until a fixedpoint is reached.
-  std::priority_queue<unsigned int, std::vector<unsigned int>,
-                      std::greater<unsigned int>>
-      Worklist, Pending;
-  SmallPtrSet<MachineBasicBlock *, 16> OnWorklist, OnPending;
 
   // The set of blocks we'll be examining.
   SmallPtrSet<const MachineBasicBlock *, 8> BlocksToExplore;
-
-  // The order in which to examine them (RPO).
-  SmallVector<MachineBasicBlock *, 16> BlockOrders;
-  SmallVector<unsigned, 32> BlockOrderNums;
 
   getBlocksForScope(DILoc, BlocksToExplore, AssignBlocks);
 
@@ -3207,65 +3208,33 @@ void InstrRefBasedLDV::buildVLocValueMap(
   for (const auto *MBB : BlocksToExplore)
     MutBlocksToExplore.insert(const_cast<MachineBasicBlock *>(MBB));
 
-  // Picks out relevants blocks RPO order and sort them. Sort their
-  // order-numbers and map back to MBB pointers later, to avoid repeated
-  // DenseMap queries during comparisons.
-  for (const auto *MBB : BlocksToExplore)
-    BlockOrderNums.push_back(BBToOrder[MBB]);
-
-  llvm::sort(BlockOrderNums);
-  for (unsigned int I : BlockOrderNums)
-    BlockOrders.push_back(OrderToBB[I]);
-  BlockOrderNums.clear();
-  unsigned NumBlocks = BlockOrders.size();
-
-  // Allocate some vectors for storing the live ins and live outs. Large.
+  // Lazily initialized for variables that have multiple definitions and need
+  // full SSA PHI placement + dataflow propagation.
+  std::priority_queue<unsigned int, std::vector<unsigned int>,
+                      std::greater<unsigned int>>
+      Worklist, Pending;
+  SmallPtrSet<MachineBasicBlock *, 16> OnWorklist, OnPending;
+  SmallVector<MachineBasicBlock *, 16> BlockOrders;
   SmallVector<DbgValue, 32> LiveIns, LiveOuts;
-  LiveIns.reserve(NumBlocks);
-  LiveOuts.reserve(NumBlocks);
-
-  // Initialize all values to start as NoVals. This signifies "it's live
-  // through, but we don't know what it is".
-  DbgValueProperties EmptyProperties(EmptyExpr, false, false);
-  for (unsigned int I = 0; I < NumBlocks; ++I) {
-    DbgValue EmptyDbgValue(I, EmptyProperties, DbgValue::NoVal);
-    LiveIns.push_back(EmptyDbgValue);
-    LiveOuts.push_back(EmptyDbgValue);
-  }
-
-  // Produce by-MBB indexes of live-in/live-outs, to ease lookup within
-  // vlocJoin.
   LiveIdxT LiveOutIdx, LiveInIdx;
-  LiveOutIdx.reserve(NumBlocks);
-  LiveInIdx.reserve(NumBlocks);
-  for (unsigned I = 0; I < NumBlocks; ++I) {
-    LiveOutIdx[BlockOrders[I]] = &LiveOuts[I];
-    LiveInIdx[BlockOrders[I]] = &LiveIns[I];
-  }
+  DbgValueProperties EmptyProperties(EmptyExpr, false, false);
+
+  SmallPtrSet<MachineBasicBlock *, 32> DefBlocks;
+  SmallVector<MachineBasicBlock *, 32> PHIBlocks;
 
   // Loop over each variable and place PHIs for it, then propagate values
   // between blocks. This keeps the locality of working on one lexical scope at
   // at time, but avoids re-processing variable values because some other
   // variable has been assigned.
   for (DebugVariableID VarID : VarsWeCareAbout) {
-    // Re-initialize live-ins and live-outs, to clear the remains of previous
-    // variables live-ins / live-outs.
-    for (unsigned int I = 0; I < NumBlocks; ++I) {
-      DbgValue EmptyDbgValue(I, EmptyProperties, DbgValue::NoVal);
-      LiveIns[I] = EmptyDbgValue;
-      LiveOuts[I] = EmptyDbgValue;
-    }
-
     // Place PHIs for variable values, using the LLVM IDF calculator.
     // Collect the set of blocks where variables are def'd.
-    SmallPtrSet<MachineBasicBlock *, 32> DefBlocks;
+    DefBlocks.clear();
     for (const MachineBasicBlock *ExpMBB : BlocksToExplore) {
       auto &TransferFunc = AllTheVLocs[ExpMBB->getNumber()].Vars;
       if (TransferFunc.contains(VarID))
         DefBlocks.insert(const_cast<MachineBasicBlock *>(ExpMBB));
     }
-
-    SmallVector<MachineBasicBlock *, 32> PHIBlocks;
 
     // Request the set of PHIs we should insert for this variable. If there's
     // only one value definition, things are very simple.
@@ -3275,6 +3244,53 @@ void InstrRefBasedLDV::buildVLocValueMap(
       continue;
     }
 
+    if (BlockOrders.empty()) {
+      // Picks out relevants blocks RPO order and sort them. Sort their
+      // order-numbers and map back to MBB pointers later, to avoid repeated
+      // queries during comparisons.
+      SmallVector<unsigned, 32> BlockOrderNums;
+      BlockOrderNums.reserve(BlocksToExplore.size());
+      for (const auto *MBB : BlocksToExplore)
+        BlockOrderNums.push_back(BBToOrder[MBB->getNumber()]);
+
+      llvm::sort(BlockOrderNums);
+      BlockOrders.reserve(BlockOrderNums.size());
+      for (unsigned int I : BlockOrderNums)
+        BlockOrders.push_back(OrderToBB[I]);
+      unsigned NumBlocks = BlockOrders.size();
+
+      // Allocate some vectors for storing the live ins and live outs. Large.
+      LiveIns.reserve(NumBlocks);
+      LiveOuts.reserve(NumBlocks);
+
+      // Initialize all values to start as NoVals. This signifies "it's live
+      // through, but we don't know what it is".
+      for (unsigned int I = 0; I < NumBlocks; ++I) {
+        DbgValue EmptyDbgValue(I, EmptyProperties, DbgValue::NoVal);
+        LiveIns.push_back(EmptyDbgValue);
+        LiveOuts.push_back(EmptyDbgValue);
+      }
+
+      // Produce by-MBB indexes of live-in/live-outs, to ease lookup within
+      // vlocJoin.
+      LiveOutIdx.reserve(NumBlocks);
+      LiveInIdx.reserve(NumBlocks);
+      for (unsigned I = 0; I < NumBlocks; ++I) {
+        LiveOutIdx[BlockOrders[I]] = &LiveOuts[I];
+        LiveInIdx[BlockOrders[I]] = &LiveIns[I];
+      }
+    } else {
+      unsigned NumBlocks = BlockOrders.size();
+      // Re-initialize live-ins and live-outs, to clear the remains of previous
+      // variables live-ins / live-outs.
+      for (unsigned int I = 0; I < NumBlocks; ++I) {
+        DbgValue EmptyDbgValue(I, EmptyProperties, DbgValue::NoVal);
+        LiveIns[I] = EmptyDbgValue;
+        LiveOuts[I] = EmptyDbgValue;
+      }
+    }
+
+    PHIBlocks.clear();
     // Otherwise: we need to place PHIs through SSA and propagate values.
     BlockPHIPlacement(MutBlocksToExplore, DefBlocks, PHIBlocks);
 
@@ -3286,7 +3302,7 @@ void InstrRefBasedLDV::buildVLocValueMap(
     }
 
     for (auto *MBB : BlockOrders) {
-      Worklist.push(BBToOrder[MBB]);
+      Worklist.push(BBToOrder[MBB->getNumber()]);
       OnWorklist.insert(MBB);
     }
 
@@ -3313,8 +3329,6 @@ void InstrRefBasedLDV::buildVLocValueMap(
         bool InLocsChanged =
             vlocJoin(*MBB, LiveOutIdx, BlocksToExplore, *LiveIn);
 
-        SmallVector<const MachineBasicBlock *, 8> Preds(MBB->predecessors());
-
         // If this block's live-in value is a VPHI, try to pick a machine-value
         // for it. This makes the machine-value available and propagated
         // through all blocks by the time value propagation finishes. We can't
@@ -3324,6 +3338,7 @@ void InstrRefBasedLDV::buildVLocValueMap(
           // eliminated and transitions from VPHI-with-location to
           // live-through-value. As a result, the selected location of any VPHI
           // might change, so we need to re-compute it on each iteration.
+          SmallVector<const MachineBasicBlock *, 8> Preds(MBB->predecessors());
           SmallVector<DbgOpID> JoinedOps;
 
           if (pickVPHILoc(JoinedOps, *MBB, LiveOutIdx, MOutLocs, Preds)) {
@@ -3373,13 +3388,14 @@ void InstrRefBasedLDV::buildVLocValueMap(
         // We should visit all successors. Ensure we'll visit any non-backedge
         // successors during this dataflow iteration; book backedge successors
         // to be visited next time around.
+        unsigned CurOrder = BBToOrder[CurBB];
         for (auto *s : MBB->successors()) {
           // Ignore out of scope / not-to-be-explored successors.
           if (!LiveInIdx.contains(s))
             continue;
 
-          unsigned Order = BBToOrder[s];
-          if (Order > BBToOrder[MBB]) {
+          unsigned Order = BBToOrder[s->getNumber()];
+          if (Order > CurOrder) {
             if (OnWorklist.insert(s).second)
               Worklist.push(Order);
           } else if (OnPending.insert(s).second && (FirstTrip || OLChanged)) {
@@ -3480,29 +3496,32 @@ void InstrRefBasedLDV::initialSetup(MachineFunction &MF) {
 
   // Collect a set of all the artificial blocks. Collect the size too, ilist
   // size calls are O(n).
+  unsigned NumBlockIDs = MF.getNumBlockIDs();
+  ArtificialBlockNums.clear();
+  ArtificialBlockNums.resize(NumBlockIDs);
   unsigned int Size = 0;
   for (auto &MBB : MF) {
     ++Size;
-    if (none_of(MBB.instrs(), hasNonArtificialLocation))
-      ArtificialBlocks.insert(&MBB);
+    if (none_of(MBB.instrs(), hasNonArtificialLocation)) {
+      ArtificialBlocks.push_back(&MBB);
+      ArtificialBlockNums.set(MBB.getNumber());
+    }
   }
 
   // Compute mappings of block <=> RPO order.
   ReversePostOrderTraversal<MachineFunction *> RPOT(&MF);
   unsigned int RPONumber = 0;
   OrderToBB.reserve(Size);
-  BBToOrder.reserve(Size);
-  BBNumToRPO.reserve(Size);
+  BBToOrder.assign(NumBlockIDs, UINT_MAX);
   auto processMBB = [&](MachineBasicBlock *MBB) {
     OrderToBB.push_back(MBB);
-    BBToOrder[MBB] = RPONumber;
-    BBNumToRPO[MBB->getNumber()] = RPONumber;
+    BBToOrder[MBB->getNumber()] = RPONumber;
     ++RPONumber;
   };
   for (MachineBasicBlock *MBB : RPOT)
     processMBB(MBB);
   for (MachineBasicBlock &MBB : MF)
-    if (!BBToOrder.contains(&MBB))
+    if (BBToOrder[MBB.getNumber()] == UINT_MAX)
       processMBB(&MBB);
 
   // Order value substitutions by their "source" operand pair, for quick lookup.
@@ -3884,9 +3903,9 @@ bool InstrRefBasedLDV::ExtendRanges(MachineFunction &MF,
   TTracker = nullptr;
 
   ArtificialBlocks.clear();
+  ArtificialBlockNums.clear();
   OrderToBB.clear();
   BBToOrder.clear();
-  BBNumToRPO.clear();
   DebugInstrNumToInstr.clear();
   DebugPHINumToValue.clear();
   OverlapFragments.clear();
@@ -4257,7 +4276,8 @@ std::optional<ValueIDNum> InstrRefBasedLDV::resolveDbgPHIsImpl(
   SmallVector<LDVSSAPhi *, 8> SortedPHIs(CreatedPHIs);
 
   llvm::sort(SortedPHIs, [&](LDVSSAPhi *A, LDVSSAPhi *B) {
-    return BBToOrder[&A->getParent()->BB] < BBToOrder[&B->getParent()->BB];
+    return BBToOrder[A->getParent()->BB.getNumber()] <
+           BBToOrder[B->getParent()->BB.getNumber()];
   });
 
   for (auto &PHI : SortedPHIs) {
