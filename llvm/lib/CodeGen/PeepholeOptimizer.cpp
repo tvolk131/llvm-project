@@ -1754,27 +1754,33 @@ bool PeepholeOptimizer::run(MachineFunction &MF) {
 
   bool Changed = false;
 
+  // During this forward scan, at some point it needs to answer the question
+  // "given a pointer to an MI in the current BB, is it located before or
+  // after the current instruction".
+  // To perform this, the following set keeps track of the non-debug,
+  // non-position MIs already seen during the scan; if a MI is not in the set,
+  // it is assumed to be located after. Newly created MIs have to be inserted
+  // in the set as well.
+  SmallPtrSet<MachineInstr *, 16> LocalMIs;
+  SmallSet<Register, 4> ImmDefRegs;
+  DenseMap<Register, MachineInstr *> ImmDefMIs;
+  SmallSet<Register, 16> FoldAsLoadDefCandidates;
+
+  // Track when a non-allocatable physical register is copied to a virtual
+  // register so that useless moves can be removed.
+  //
+  // $physreg is the map index; MI is the last valid `%vreg = COPY $physreg`
+  // without any intervening re-definition of $physreg.
+  DenseMap<Register, MachineInstr *> NAPhysToVirtMIs;
+
   for (MachineBasicBlock &MBB : MF) {
     bool SeenMoveImm = false;
 
-    // During this forward scan, at some point it needs to answer the question
-    // "given a pointer to an MI in the current BB, is it located before or
-    // after the current instruction".
-    // To perform this, the following set keeps track of the MIs already seen
-    // during the scan, if a MI is not in the set, it is assumed to be located
-    // after. Newly created MIs have to be inserted in the set as well.
-    SmallPtrSet<MachineInstr *, 16> LocalMIs;
-    SmallSet<Register, 4> ImmDefRegs;
-    DenseMap<Register, MachineInstr *> ImmDefMIs;
-    SmallSet<Register, 16> FoldAsLoadDefCandidates;
-
-    // Track when a non-allocatable physical register is copied to a virtual
-    // register so that useless moves can be removed.
-    //
-    // $physreg is the map index; MI is the last valid `%vreg = COPY $physreg`
-    // without any intervening re-definition of $physreg.
-    DenseMap<Register, MachineInstr *> NAPhysToVirtMIs;
-
+    LocalMIs.clear();
+    ImmDefRegs.clear();
+    ImmDefMIs.clear();
+    FoldAsLoadDefCandidates.clear();
+    NAPhysToVirtMIs.clear();
     CopySrcMIs.clear();
 
     bool IsLoopHeader = MLI->isLoopHeader(&MBB);
@@ -1784,7 +1790,6 @@ bool PeepholeOptimizer::run(MachineFunction &MF) {
       MachineInstr *MI = &*MII;
       // We may be erasing MI below, increment MII now.
       ++MII;
-      LocalMIs.insert(MI);
 
       // Skip debug instructions. They should not affect this peephole
       // optimization.
@@ -1794,6 +1799,8 @@ bool PeepholeOptimizer::run(MachineFunction &MF) {
       if (MI->isPosition())
         continue;
 
+      LocalMIs.insert(MI);
+
       if (IsLoopHeader && MI->isPHI()) {
         if (optimizeRecurrence(*MI)) {
           Changed = true;
@@ -1801,7 +1808,8 @@ bool PeepholeOptimizer::run(MachineFunction &MF) {
         }
       }
 
-      if (!MI->isCopy()) {
+      // Nothing to invalidate if no non-allocatable physreg copies are tracked.
+      if (!MI->isCopy() && !NAPhysToVirtMIs.empty()) {
         for (const MachineOperand &MO : MI->operands()) {
           // Visit all operands: definitions can be implicit or explicit.
           if (MO.isReg()) {
