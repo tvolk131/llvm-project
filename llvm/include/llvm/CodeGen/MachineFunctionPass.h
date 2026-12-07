@@ -24,6 +24,8 @@
 
 namespace llvm {
 
+class MachineModuleInfo;
+
 /// MachineFunctionPass - This class adapts the FunctionPass interface to
 /// allow convenient creation of passes that operate on the MachineFunction
 /// representation. Instead of overriding runOnFunction, subclasses
@@ -68,6 +70,11 @@ private:
   MachineFunctionProperties RequiredProperties;
   MachineFunctionProperties SetProperties;
   MachineFunctionProperties ClearedProperties;
+  MachineModuleInfo *CachedMMI = nullptr;
+  uint64_t CachedMMIGeneration = 0;
+
+  MachineModuleInfo &getMachineModuleInfo();
+  bool runWithDroppedVarStats(MachineFunction &MF);
 
   /// createPrinterPass - Get a machine function printer pass.
   Pass *createPrinterPass(raw_ostream &O,

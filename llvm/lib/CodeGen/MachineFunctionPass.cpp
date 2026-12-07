@@ -50,13 +50,55 @@ Pass *MachineFunctionPass::createPrinterPass(raw_ostream &O,
   return createMachineFunctionPrinterPass(O, Banner);
 }
 
+MachineModuleInfo &MachineFunctionPass::getMachineModuleInfo() {
+  uint64_t Gen = getResolver()->getGeneration();
+  if (LLVM_UNLIKELY(CachedMMIGeneration != Gen)) {
+    CachedMMI = &getAnalysis<MachineModuleInfoWrapperPass>().getMMI();
+    CachedMMIGeneration = Gen;
+  }
+  assert(CachedMMI == &getAnalysis<MachineModuleInfoWrapperPass>().getMMI() &&
+         "MachineModuleInfo changed unexpectedly");
+  return *CachedMMI;
+}
+
+LLVM_ATTRIBUTE_NOINLINE bool
+MachineFunctionPass::runWithDroppedVarStats(MachineFunction &MF) {
+  DroppedVariableStatsMIR DroppedVarStatsMF;
+  auto PassName = getPassName();
+  DroppedVarStatsMF.runBeforePass(PassName, &MF);
+  bool RV = runOnMachineFunction(MF);
+  DroppedVarStatsMF.runAfterPass(PassName, &MF);
+  return RV;
+}
+
+LLVM_ATTRIBUTE_NOINLINE static void
+emitSizeChangeRemark(const Pass &P, MachineFunction &MF, unsigned CountBefore) {
+  unsigned CountAfter = MF.getInstructionCount();
+  if (CountBefore == CountAfter)
+    return;
+  MachineOptimizationRemarkEmitter MORE(MF, nullptr);
+  MORE.emit([&]() {
+    int64_t Delta =
+        static_cast<int64_t>(CountAfter) - static_cast<int64_t>(CountBefore);
+    MachineOptimizationRemarkAnalysis R("size-info", "FunctionMISizeChange",
+                                        MF.getFunction().getSubprogram(),
+                                        &MF.front());
+    R << NV("Pass", P.getPassName())
+      << ": Function: " << NV("Function", MF.getFunction().getName()) << ": "
+      << "MI Instruction count changed from "
+      << NV("MIInstrsBefore", CountBefore) << " to "
+      << NV("MIInstrsAfter", CountAfter) << "; Delta: " << NV("Delta", Delta);
+    return R;
+  });
+}
+
 bool MachineFunctionPass::runOnFunction(Function &F) {
   // Do not codegen any 'available_externally' functions at all, they have
   // definitions outside the translation unit.
   if (F.hasAvailableExternallyLinkage())
     return false;
 
-  MachineModuleInfo &MMI = getAnalysis<MachineModuleInfoWrapperPass>().getMMI();
+  MachineModuleInfo &MMI = getMachineModuleInfo();
   MachineFunction &MF = MMI.getOrCreateMachineFunction(F);
 
   MachineFunctionProperties &MFProps = MF.getProperties();
@@ -74,7 +116,7 @@ bool MachineFunctionPass::runOnFunction(Function &F) {
   }
 #endif
   // Collect the MI count of the function before the pass.
-  unsigned CountBefore, CountAfter;
+  unsigned CountBefore = 0;
 
   // Check if the user asked for size remarks.
   bool ShouldEmitSizeRemarks =
@@ -82,44 +124,16 @@ bool MachineFunctionPass::runOnFunction(Function &F) {
 
   // If we want size remarks, collect the number of MachineInstrs in our
   // MachineFunction before the pass runs.
-  if (ShouldEmitSizeRemarks)
+  if (LLVM_UNLIKELY(ShouldEmitSizeRemarks))
     CountBefore = MF.getInstructionCount();
 
   MFProps.reset(ClearedProperties);
 
-  bool RV;
-  if (DroppedVarStatsMIR) {
-    DroppedVariableStatsMIR DroppedVarStatsMF;
-    auto PassName = getPassName();
-    DroppedVarStatsMF.runBeforePass(PassName, &MF);
-    RV = runOnMachineFunction(MF);
-    DroppedVarStatsMF.runAfterPass(PassName, &MF);
-  } else {
-    RV = runOnMachineFunction(MF);
-  }
+  bool RV = LLVM_UNLIKELY(DroppedVarStatsMIR) ? runWithDroppedVarStats(MF)
+                                              : runOnMachineFunction(MF);
 
-  if (ShouldEmitSizeRemarks) {
-    // We wanted size remarks. Check if there was a change to the number of
-    // MachineInstrs in the module. Emit a remark if there was a change.
-    CountAfter = MF.getInstructionCount();
-    if (CountBefore != CountAfter) {
-      MachineOptimizationRemarkEmitter MORE(MF, nullptr);
-      MORE.emit([&]() {
-        int64_t Delta = static_cast<int64_t>(CountAfter) -
-                        static_cast<int64_t>(CountBefore);
-        MachineOptimizationRemarkAnalysis R("size-info", "FunctionMISizeChange",
-                                            MF.getFunction().getSubprogram(),
-                                            &MF.front());
-        R << NV("Pass", getPassName())
-          << ": Function: " << NV("Function", F.getName()) << ": "
-          << "MI Instruction count changed from "
-          << NV("MIInstrsBefore", CountBefore) << " to "
-          << NV("MIInstrsAfter", CountAfter)
-          << "; Delta: " << NV("Delta", Delta);
-        return R;
-      });
-    }
-  }
+  if (LLVM_UNLIKELY(ShouldEmitSizeRemarks))
+    emitSizeChangeRemark(*this, MF, CountBefore);
 
   MFProps.set(SetProperties);
 
@@ -130,7 +144,7 @@ bool MachineFunctionPass::printIRUnit(raw_ostream &OS, Function &F) {
   // available_externally functions are not codegen'd (see runOnFunction).
   if (F.hasAvailableExternallyLinkage())
     return false;
-  MachineModuleInfo &MMI = getAnalysis<MachineModuleInfoWrapperPass>().getMMI();
+  MachineModuleInfo &MMI = getMachineModuleInfo();
   MachineFunction &MF = MMI.getOrCreateMachineFunction(F);
   bool SourceLocFilterEmpty = isSourceLocFilterEmpty();
   if (!isFunctionInPrintList(MF.getName()))
