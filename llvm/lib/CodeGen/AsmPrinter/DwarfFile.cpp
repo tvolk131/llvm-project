@@ -10,6 +10,7 @@
 #include "DwarfCompileUnit.h"
 #include "DwarfDebug.h"
 #include "DwarfUnit.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/CodeGen/AsmPrinter.h"
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/MC/MCStreamer.h"
@@ -106,9 +107,16 @@ void DwarfFile::addScopeVariable(LexicalScope *LS, DbgVariable *Var) {
   auto &ScopeVars = ScopeVariables[LS];
   const DILocalVariable *DV = Var->getVariable();
   if (unsigned ArgNum = DV->getArg()) {
-    auto Ret = ScopeVars.Args.insert({ArgNum, Var});
-    assert(Ret.second);
-    (void)Ret;
+    auto It = llvm::lower_bound(
+        ScopeVars.Args, ArgNum,
+        [](const std::pair<unsigned, DbgVariable *> &P, unsigned Val) {
+          return P.first < Val;
+        });
+    if (It != ScopeVars.Args.end() && It->first == ArgNum) {
+      assert(false && "Duplicate argument number in scope");
+      return;
+    }
+    ScopeVars.Args.insert(It, {ArgNum, Var});
   } else {
     ScopeVars.Locals.push_back(Var);
   }
@@ -124,7 +132,7 @@ DwarfFile::addRange(const DwarfCompileUnit &CU, SmallVector<RangeSpan, 2> R) {
   bool CanReuseLastRange = false;
 
   if (!CURangeLists.empty()) {
-    auto Last = CURangeLists.back();
+    const auto &Last = CURangeLists.back();
     if (Last.CU == &CU && Last.Ranges == R) {
       CanReuseLastRange = true;
     }

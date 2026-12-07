@@ -1102,12 +1102,19 @@ DIE *DwarfCompileUnit::constructLabelDIE(DbgLabel &DL,
   return LabelDie;
 }
 
+/// Return true if \p Var may reference other local variables in its type
+/// bounds/location expressions (and therefore needs topological sorting).
+static bool mayHaveLocalDependencies(const DbgVariable *Var) {
+  auto *Array = dyn_cast_or_null<DICompositeType>(Var->getType());
+  return Array && Array->getTag() == dwarf::DW_TAG_array_type;
+}
+
 /// Return all DIVariables that appear in count: expressions.
 static SmallVector<const DIVariable *, 2> dependencies(DbgVariable *Var) {
   SmallVector<const DIVariable *, 2> Result;
-  auto *Array = dyn_cast<DICompositeType>(Var->getType());
-  if (!Array || Array->getTag() != dwarf::DW_TAG_array_type)
+  if (!mayHaveLocalDependencies(Var))
     return Result;
+  auto *Array = cast<DICompositeType>(Var->getType());
   if (auto *DLVar = Array->getDataLocation())
     Result.push_back(DLVar);
   if (auto *AsVar = Array->getAssociated())
@@ -1243,19 +1250,33 @@ DIE *DwarfCompileUnit::createAndAddScopeChildren(LexicalScope *Scope,
                                                  DIE &ScopeDIE) {
   DIE *ObjectPointer = nullptr;
 
-  // Emit function arguments (order is significant).
-  auto Vars = DU->getScopeVariables().lookup(Scope);
-  for (auto &DV : Vars.Args)
-    ScopeDIE.addChild(constructVariableDIE(*DV.second, *Scope, ObjectPointer));
+  auto &ScopeVariables = DU->getScopeVariables();
+  if (auto It = ScopeVariables.find(Scope); It != ScopeVariables.end()) {
+    auto &Vars = It->second;
+    // Emit function arguments (order is significant).
+    for (auto &DV : Vars.Args)
+      ScopeDIE.addChild(
+          constructVariableDIE(*DV.second, *Scope, ObjectPointer));
 
-  // Emit local variables.
-  auto Locals = sortLocalVars(Vars.Locals);
-  for (DbgVariable *DV : Locals)
-    ScopeDIE.addChild(constructVariableDIE(*DV, *Scope, ObjectPointer));
+    // Emit local variables. Only run the topological sort when at least one
+    // local has an array type that may reference another local variable.
+    if (!Vars.Locals.empty() &&
+        llvm::any_of(Vars.Locals, mayHaveLocalDependencies)) {
+      auto Locals = sortLocalVars(Vars.Locals);
+      for (DbgVariable *DV : Locals)
+        ScopeDIE.addChild(constructVariableDIE(*DV, *Scope, ObjectPointer));
+    } else {
+      for (DbgVariable *DV : Vars.Locals)
+        ScopeDIE.addChild(constructVariableDIE(*DV, *Scope, ObjectPointer));
+    }
+  }
 
   // Emit labels.
-  for (DbgLabel *DL : DU->getScopeLabels().lookup(Scope))
-    ScopeDIE.addChild(constructLabelDIE(*DL, *Scope));
+  const auto &ScopeLabels = DU->getScopeLabels();
+  if (auto It = ScopeLabels.find(Scope); It != ScopeLabels.end()) {
+    for (DbgLabel *DL : It->second)
+      ScopeDIE.addChild(constructLabelDIE(*DL, *Scope));
+  }
 
   // Track other local entities (skipped in gmlt-like data).
   // This creates mapping between CU and a set of local declarations that
@@ -1275,8 +1296,10 @@ DIE *DwarfCompileUnit::createAndAddScopeChildren(LexicalScope *Scope,
     // within the scope range.
     if (getAbstractScopeDIEs().lookup(DS))
       return false;
-    auto Vars = DU->getScopeVariables().lookup(S);
-    if (!Vars.Args.empty() || !Vars.Locals.empty())
+    const auto &ScopeVars = DU->getScopeVariables();
+    if (auto It = ScopeVars.find(S);
+        It != ScopeVars.end() &&
+        (!It->second.Args.empty() || !It->second.Locals.empty()))
       return false;
     return includeMinimalInlineScopes() ||
            DD->getLocalDeclsForScope(DS).empty();
