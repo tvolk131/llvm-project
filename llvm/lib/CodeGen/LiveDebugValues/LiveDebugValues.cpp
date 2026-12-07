@@ -81,17 +81,27 @@ public:
   }
 };
 
-struct LiveDebugValues {
-  LiveDebugValues();
-  ~LiveDebugValues() = default;
-  bool run(MachineFunction &MF, bool ShouldEmitDebugEntryValues);
-
-private:
-  std::unique_ptr<LDVImpl> InstrRefImpl;
-  std::unique_ptr<LDVImpl> VarLocImpl;
-  MachineDominatorTree MDT;
-};
 } // namespace
+
+static bool runLiveDebugValues(MachineFunction &MF,
+                               bool ShouldEmitDebugEntryValues) {
+  bool InstrRefBased = MF.useDebugInstrRef();
+  // Allow the user to force selection of InstrRef LDV.
+  InstrRefBased |= ForceInstrRefLDV;
+
+  if (InstrRefBased) {
+    MachineDominatorTree MDT;
+    MDT.recalculate(MF);
+    std::unique_ptr<LDVImpl> InstrRefImpl(
+        llvm::makeInstrRefBasedLiveDebugValues());
+    return InstrRefImpl->ExtendRanges(MF, &MDT, ShouldEmitDebugEntryValues,
+                                      InputBBLimit, InputDbgValueLimit);
+  }
+
+  std::unique_ptr<LDVImpl> VarLocImpl(llvm::makeVarLocBasedLiveDebugValues());
+  return VarLocImpl->ExtendRanges(MF, nullptr, ShouldEmitDebugEntryValues,
+                                  InputBBLimit, InputDbgValueLimit);
+}
 
 char LiveDebugValuesLegacy::ID = 0;
 
@@ -103,20 +113,16 @@ INITIALIZE_PASS(LiveDebugValuesLegacy, DEBUG_TYPE, "Live DEBUG_VALUE analysis",
 /// Default construct and initialize the pass.
 LiveDebugValuesLegacy::LiveDebugValuesLegacy() : MachineFunctionPass(ID) {}
 
-LiveDebugValues::LiveDebugValues() {
-  InstrRefImpl =
-      std::unique_ptr<LDVImpl>(llvm::makeInstrRefBasedLiveDebugValues());
-  VarLocImpl = std::unique_ptr<LDVImpl>(llvm::makeVarLocBasedLiveDebugValues());
-}
-
 PreservedAnalyses
 LiveDebugValuesPass::run(MachineFunction &MF,
                          MachineFunctionAnalysisManager &MFAM) {
+  if (!MF.getFunction().getSubprogram())
+    return PreservedAnalyses::all();
 
   const Module *M = MF.getFunction().getParent();
   bool ShouldEmitDebugEntryValues =
       MF.getTarget().shouldEmitDebugEntryValues(M->getDebuggerTuning());
-  if (!LiveDebugValues().run(MF, ShouldEmitDebugEntryValues))
+  if (!runLiveDebugValues(MF, ShouldEmitDebugEntryValues))
     return PreservedAnalyses::all();
   auto PA = getMachineFunctionPassPreservedAnalyses();
   PA.preserveSet<CFGAnalyses>();
@@ -124,30 +130,14 @@ LiveDebugValuesPass::run(MachineFunction &MF,
 }
 
 bool LiveDebugValuesLegacy::runOnMachineFunction(MachineFunction &MF) {
+  if (!MF.getFunction().getSubprogram())
+    return false;
+
   auto *TPC = &getAnalysis<TargetPassConfig>();
   const Module *M = MF.getFunction().getParent();
-  return LiveDebugValues().run(
+  return runLiveDebugValues(
       MF, TPC->getTM<TargetMachine>().shouldEmitDebugEntryValues(
               M->getDebuggerTuning()));
-}
-
-bool LiveDebugValues::run(MachineFunction &MF,
-                          bool ShouldEmitDebugEntryValues) {
-  bool InstrRefBased = MF.useDebugInstrRef();
-  // Allow the user to force selection of InstrRef LDV.
-  InstrRefBased |= ForceInstrRefLDV;
-
-  LDVImpl *TheImpl = &*VarLocImpl;
-
-  MachineDominatorTree *DomTree = nullptr;
-  if (InstrRefBased) {
-    DomTree = &MDT;
-    MDT.recalculate(MF);
-    TheImpl = &*InstrRefImpl;
-  }
-
-  return TheImpl->ExtendRanges(MF, DomTree, ShouldEmitDebugEntryValues,
-                               InputBBLimit, InputDbgValueLimit);
 }
 
 bool llvm::debuginfoShouldUseDebugInstrRef(const Triple &T) {
