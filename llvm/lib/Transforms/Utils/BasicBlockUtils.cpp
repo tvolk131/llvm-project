@@ -45,6 +45,7 @@
 #include "llvm/Transforms/Utils/Local.h"
 #include <cassert>
 #include <cstdint>
+#include <iterator>
 #include <string>
 #include <utility>
 #include <vector>
@@ -458,19 +459,39 @@ bool llvm::MergeBlockSuccessorsIntoGivenBlocks(
 ///
 /// Possible improvements:
 /// - Check fully overlapping fragments and not only identical fragments.
-static bool removeRedundantDbgInstrsUsingBackwardScan(BasicBlock *BB) {
+static bool removeRedundantDbgInstrsUsingBackwardScan(BasicBlock *BB,
+                                                      unsigned &NumDbgVars,
+                                                      bool &HasDbgAssign) {
   SmallVector<DbgVariableRecord *, 8> ToBeRemoved;
   SmallDenseSet<DebugVariable> VariableSet;
   for (auto &I : reverse(*BB)) {
-    for (DbgVariableRecord &DVR :
-         reverse(filterDbgVars(I.getDbgRecordRange()))) {
+    if (!I.getDbgMarker())
+      continue;
+    auto DbgVars = reverse(filterDbgVars(I.getDbgRecordRange()));
+    auto It = DbgVars.begin(), End = DbgVars.end();
+    if (It == End)
+      continue;
+    // Saturate at 2 to avoid integer wrap on huge blocks; overestimating only
+    // causes the forward scan to run.
+    if (NumDbgVars < 2)
+      ++NumDbgVars;
+    DbgVariableRecord &First = *It;
+    HasDbgAssign |= First.isDbgAssign();
+    if (std::next(It) == End)
+      continue;
+
+    VariableSet.insert(DebugVariable(First.getVariable(), First.getExpression(),
+                                     First.getDebugLoc()->getInlinedAt()));
+    for (++It; It != End; ++It) {
+      DbgVariableRecord &DVR = *It;
+      if (NumDbgVars < 2)
+        ++NumDbgVars;
+      HasDbgAssign |= DVR.isDbgAssign();
       DebugVariable Key(DVR.getVariable(), DVR.getExpression(),
                         DVR.getDebugLoc()->getInlinedAt());
-      auto R = VariableSet.insert(Key);
       // If the same variable fragment is described more than once it is enough
-      // to keep the last one (i.e. the first found since we for reverse
-      // iteration).
-      if (R.second)
+      // to keep the last one (first found since we iterate in reverse).
+      if (VariableSet.insert(Key).second)
         continue;
 
       if (DVR.isDbgAssign()) {
@@ -482,8 +503,8 @@ static bool removeRedundantDbgInstrsUsingBackwardScan(BasicBlock *BB) {
 
       ToBeRemoved.push_back(&DVR);
     }
-    // Sequence with consecutive dbg.value instrs ended. Clear the map to
-    // restart identifying redundant instructions if case we find another
+    // Sequence with consecutive dbg.value instrs ended. Clear the set to
+    // restart identifying redundant instructions in case we find another
     // dbg.value sequence.
     VariableSet.clear();
   }
@@ -519,6 +540,8 @@ static bool removeRedundantDbgInstrsUsingForwardScan(BasicBlock *BB) {
                 std::pair<SmallVector<Value *, 4>, DIExpression *>, 4>
       VariableMap;
   for (auto &I : *BB) {
+    if (!I.getDbgMarker())
+      continue;
     for (DbgVariableRecord &DVR :
          make_early_inc_range(filterDbgVars(I.getDbgRecordRange()))) {
       if (DVR.getType() == DbgVariableRecord::LocationType::Declare)
@@ -537,9 +560,9 @@ static bool removeRedundantDbgInstrsUsingForwardScan(BasicBlock *BB) {
       if (Inserted || VMI->second.first != Values ||
           VMI->second.second != DVR.getExpression()) {
         if (IsDbgValueKind)
-          VMI->second = {Values, DVR.getExpression()};
+          VMI->second = {std::move(Values), DVR.getExpression()};
         else
-          VMI->second = {Values, nullptr};
+          VMI->second = {std::move(Values), nullptr};
         continue;
       }
       // Don't delete dbg.assign intrinsics that are linked to instructions.
@@ -581,6 +604,8 @@ static bool removeUndefDbgAssignsFromEntryBlock(BasicBlock *BB) {
   // Remove undef dbg.assign intrinsics that are encountered before
   // any non-undef intrinsics from the entry block.
   for (auto &I : *BB) {
+    if (!I.getDbgMarker())
+      continue;
     for (DbgVariableRecord &DVR :
          make_early_inc_range(filterDbgVars(I.getDbgRecordRange()))) {
       if (!DVR.isDbgValue() && !DVR.isDbgAssign())
@@ -606,6 +631,8 @@ static bool removeUndefDbgAssignsFromEntryBlock(BasicBlock *BB) {
 
 bool llvm::RemoveRedundantDbgInstrs(BasicBlock *BB) {
   bool MadeChanges = false;
+  unsigned NumDbgVars = 0;
+  bool HasDbgAssign = false;
   // By using the "backward scan" strategy before the "forward scan" strategy we
   // can remove both dbg.value (2) and (3) in a situation like this:
   //
@@ -617,11 +644,15 @@ bool llvm::RemoveRedundantDbgInstrs(BasicBlock *BB) {
   // The backward scan will remove (2), it is made obsolete by (3). After
   // getting (2) out of the way, the foward scan will remove (3) since "x"
   // already is described as having the value V1 at (1).
-  MadeChanges |= removeRedundantDbgInstrsUsingBackwardScan(BB);
-  if (BB->isEntryBlock() &&
+  MadeChanges |=
+      removeRedundantDbgInstrsUsingBackwardScan(BB, NumDbgVars, HasDbgAssign);
+  if (NumDbgVars == 0)
+    return MadeChanges;
+  if (HasDbgAssign && BB->isEntryBlock() &&
       isAssignmentTrackingEnabled(*BB->getParent()->getParent()))
     MadeChanges |= removeUndefDbgAssignsFromEntryBlock(BB);
-  MadeChanges |= removeRedundantDbgInstrsUsingForwardScan(BB);
+  if (NumDbgVars >= 2)
+    MadeChanges |= removeRedundantDbgInstrsUsingForwardScan(BB);
 
   if (MadeChanges)
     LLVM_DEBUG(dbgs() << "Removed redundant dbg instrs from: "
