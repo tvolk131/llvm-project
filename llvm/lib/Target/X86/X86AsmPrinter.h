@@ -37,6 +37,7 @@ private:
   bool EmitFPOData = false;
   bool ShouldEmitWeakSwiftAsyncExtendedFramePointerFlags = false;
   bool IndCSPrefix = false;
+  bool HasKCFI = false;
   bool EnableImportCallOptimization = false;
   bool SplitChainedAtEndOfBlock = false;
 
