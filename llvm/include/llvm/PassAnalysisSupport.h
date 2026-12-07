@@ -26,6 +26,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Compiler.h"
 #include <cassert>
+#include <cstdint>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -188,7 +189,11 @@ public:
   /// Clear cache that is used to connect a pass to the analysis (PassInfo).
   void clearAnalysisImpls() {
     AnalysisImpls.clear();
+    ++Generation;
   }
+
+  /// Monotonically increasing counter bumped whenever AnalysisImpls is cleared.
+  uint64_t getGeneration() const { return Generation; }
 
   /// Return analysis result or null if it doesn't exist.
   LLVM_ABI Pass *getAnalysisIfAvailable(AnalysisID ID) const;
@@ -200,6 +205,8 @@ private:
 
   /// PassManager that is used to resolve analysis info
   PMDataManager &PM;
+
+  uint64_t Generation = 1;
 };
 
 /// getAnalysisIfAvailable<AnalysisType>() - Subclasses use this function to
