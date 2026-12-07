@@ -238,6 +238,9 @@ class AArch64FunctionInfo final : public MachineFunctionInfo {
   /// True if the function need asynchronous unwind information.
   mutable std::optional<bool> NeedsAsyncDwarfUnwindInfo;
 
+  /// Cached result of the "import-call-optimization" module flag.
+  mutable std::optional<bool> HasImportCallOptimization;
+
   int64_t StackProbeSize = 0;
 
   // Holds a register containing pstate.sm. This is set
@@ -628,6 +631,7 @@ public:
 
   bool needsDwarfUnwindInfo(const MachineFunction &MF) const;
   bool needsAsyncDwarfUnwindInfo(const MachineFunction &MF) const;
+  bool hasImportCallOptimization(const MachineFunction &MF) const;
 
   bool hasStreamingModeChanges() const { return HasStreamingModeChanges; }
   void setHasStreamingModeChanges(bool HasChanges) {
