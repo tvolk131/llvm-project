@@ -185,7 +185,9 @@ MachineFunctionInfo *AArch64FunctionInfo::clone(
     BumpPtrAllocator &Allocator, MachineFunction &DestMF,
     const DenseMap<MachineBasicBlock *, MachineBasicBlock *> &Src2DstMBB)
     const {
-  return DestMF.cloneInfo<AArch64FunctionInfo>(*this);
+  auto *Clone = DestMF.cloneInfo<AArch64FunctionInfo>(*this);
+  Clone->HasImportCallOptimization.reset();
+  return Clone;
 }
 
 static bool isLRSpilled(const MachineFunction &MF) {
@@ -249,4 +251,13 @@ bool AArch64FunctionInfo::needsAsyncDwarfUnwindInfo(
          AFI->hasStreamingModeChanges());
   }
   return *NeedsAsyncDwarfUnwindInfo;
+}
+
+bool AArch64FunctionInfo::hasImportCallOptimization(
+    const MachineFunction &MF) const {
+  if (!HasImportCallOptimization)
+    HasImportCallOptimization =
+        MF.getFunction().getParent()->getModuleFlag(
+            "import-call-optimization") != nullptr;
+  return *HasImportCallOptimization;
 }
