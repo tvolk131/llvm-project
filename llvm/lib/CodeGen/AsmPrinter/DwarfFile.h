@@ -108,7 +108,7 @@ class DwarfFile {
 public:
   DwarfFile(AsmPrinter *AP, StringRef Pref, BumpPtrAllocator &DA);
 
-  const SmallVectorImpl<std::unique_ptr<DwarfCompileUnit>> &getUnits() {
+  const SmallVectorImpl<std::unique_ptr<DwarfCompileUnit>> &getUnits() const {
     return CUs;
   }
 

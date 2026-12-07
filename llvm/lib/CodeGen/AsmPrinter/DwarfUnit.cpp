@@ -446,6 +446,15 @@ void DwarfUnit::addDIETypeSignature(DIE &Die, uint64_t Signature) {
 
 void DwarfUnit::addDIEEntry(DIE &Die, dwarf::Attribute Attribute,
                             DIEEntry Entry) {
+  if (DD->getSingleCompileUnit()) {
+#ifndef NDEBUG
+    const DIEUnit *DieU = Die.getUnit();
+    const DIEUnit *EntryU = Entry.getEntry().getUnit();
+    assert((!DieU || DieU == this) && (!EntryU || EntryU == this));
+#endif
+    addAttribute(Die, Attribute, dwarf::DW_FORM_ref4, Entry);
+    return;
+  }
   const DIEUnit *CU = Die.getUnit();
   const DIEUnit *EntryCU = Entry.getEntry().getUnit();
   if (!CU)

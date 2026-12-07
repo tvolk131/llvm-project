@@ -744,11 +744,19 @@ protected:
   virtual void finishTargetUnitAttributes(const DICompileUnit &DIUnit,
                                           DwarfCompileUnit &NewCU) {}
 
-  const SmallVectorImpl<std::unique_ptr<DwarfCompileUnit>> &getUnits() {
+  const SmallVectorImpl<std::unique_ptr<DwarfCompileUnit>> &getUnits() const {
     return InfoHolder.getUnits();
   }
 
 public:
+  /// Returns the sole compile unit when only one unit exists at the time of the
+  /// query (with no type units and no split DWARF), or nullptr otherwise.
+  const DwarfCompileUnit *getSingleCompileUnit() const {
+    const auto &Units = InfoHolder.getUnits();
+    if (Units.size() == 1 && !generateTypeUnits() && !useSplitDwarf())
+      return Units[0].get();
+    return nullptr;
+  }
   //===--------------------------------------------------------------------===//
   // Target hooks for debug info customization.
   //

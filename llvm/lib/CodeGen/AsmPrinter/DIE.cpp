@@ -684,9 +684,11 @@ void DIEEntry::emitValue(const AsmPrinter *AP, dwarf::Form Form) const {
 
   case dwarf::DW_FORM_ref_addr: {
     // Get the absolute offset for this DIE within the debug info/types section.
-    uint64_t Addr = Entry->getDebugSectionOffset();
+    const DIEUnit *Unit = Entry->getUnit();
+    assert(Unit && "DIE must be owned by a DIEUnit to get its absolute offset");
+    uint64_t Addr = Unit->getDebugSectionOffset() + Entry->getOffset();
     if (const MCSymbol *SectionSym =
-            Entry->getUnit()->getCrossSectionRelativeBaseAddress()) {
+            Unit->getCrossSectionRelativeBaseAddress()) {
       AP->emitLabelPlusOffset(SectionSym, Addr,
                               sizeOf(AP->getDwarfFormParams(), Form), true);
       return;

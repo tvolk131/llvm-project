@@ -12,6 +12,7 @@
 
 #include "llvm/CodeGen/AccelTable.h"
 #include "DwarfCompileUnit.h"
+#include "DwarfDebug.h"
 #include "DwarfUnit.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
@@ -750,16 +751,27 @@ void llvm::emitDWARF5AccelTable(
       .emit();
 }
 
+static uint64_t getAppleAccelDieOffset(const AsmPrinter *Asm, const DIE &Die) {
+  if (const DwarfDebug *DD = Asm->getDwarfDebug()) {
+    if (const DwarfCompileUnit *CU = DD->getSingleCompileUnit()) {
+      uint64_t Offset = CU->getDebugSectionOffset() + Die.getOffset();
+      assert(Offset == Die.getDebugSectionOffset());
+      return Offset;
+    }
+  }
+  return Die.getDebugSectionOffset();
+}
+
 void AppleAccelTableOffsetData::emit(AsmPrinter *Asm) const {
-  assert(Die.getDebugSectionOffset() <= UINT32_MAX &&
-         "The section offset exceeds the limit.");
-  Asm->emitInt32(Die.getDebugSectionOffset());
+  uint64_t Offset = getAppleAccelDieOffset(Asm, Die);
+  assert(Offset <= UINT32_MAX && "The section offset exceeds the limit.");
+  Asm->emitInt32(Offset);
 }
 
 void AppleAccelTableTypeData::emit(AsmPrinter *Asm) const {
-  assert(Die.getDebugSectionOffset() <= UINT32_MAX &&
-         "The section offset exceeds the limit.");
-  Asm->emitInt32(Die.getDebugSectionOffset());
+  uint64_t Offset = getAppleAccelDieOffset(Asm, Die);
+  assert(Offset <= UINT32_MAX && "The section offset exceeds the limit.");
+  Asm->emitInt32(Offset);
   Asm->emitInt16(Die.getTag());
   Asm->emitInt8(0);
 }
