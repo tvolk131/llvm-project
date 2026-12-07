@@ -90,8 +90,6 @@ bool X86AsmPrinter::runOnMachineFunction(MachineFunction &MF) {
   const Module *M = MF.getFunction().getParent();
   EmitFPOData = Subtarget->isTargetWin32() && M->getCodeViewFlag();
 
-  IndCSPrefix = M->getModuleFlag("indirect_branch_cs_prefix");
-
   SetupMachineFunction(MF);
 
   if (Subtarget->isTargetCOFF()) {
@@ -111,8 +109,6 @@ bool X86AsmPrinter::runOnMachineFunction(MachineFunction &MF) {
   emitXRayTable();
 
   EmitFPOData = false;
-
-  IndCSPrefix = false;
 
   // We didn't modify anything.
   return false;
@@ -170,9 +166,9 @@ void X86AsmPrinter::EmitKCFITypePadding(const MachineFunction &MF,
 /// emitKCFITypeId - Emit the KCFI type information in architecture specific
 /// format.
 void X86AsmPrinter::emitKCFITypeId(const MachineFunction &MF) {
-  const Function &F = MF.getFunction();
-  if (!F.getParent()->getModuleFlag("kcfi"))
+  if (!HasKCFI)
     return;
+  const Function &F = MF.getFunction();
 
   ConstantInt *Type = nullptr;
   if (const MDNode *MD = F.getMetadata(LLVMContext::MD_kcfi_type))
@@ -922,6 +918,9 @@ bool X86AsmPrinter::PrintAsmMemoryOperand(const MachineInstr *MI, unsigned OpNo,
 }
 
 void X86AsmPrinter::emitStartOfAsmFile(Module &M) {
+  IndCSPrefix = M.getModuleFlag("indirect_branch_cs_prefix") != nullptr;
+  HasKCFI = M.getModuleFlag("kcfi") != nullptr;
+
   const Triple &TT = M.getTargetTriple();
 
   if (TT.isOSBinFormatELF()) {
