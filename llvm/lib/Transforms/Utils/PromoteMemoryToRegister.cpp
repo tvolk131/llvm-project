@@ -186,7 +186,7 @@ public:
   }
 
   void clear() { DVRAssigns.clear(); }
-  bool empty() { return DVRAssigns.empty(); }
+  bool empty() const { return DVRAssigns.empty(); }
 };
 
 struct AllocaInfo {
@@ -365,10 +365,10 @@ public:
 
 struct PromoteMem2Reg {
   /// The alloca instructions being promoted.
-  std::vector<AllocaInst *> Allocas;
+  SmallVector<AllocaInst *, 16> Allocas;
 
   DominatorTree &DT;
-  DIBuilder DIB;
+  std::optional<DIBuilder> DIB;
 
   /// A cache of @llvm.assume intrinsics used by SimplifyInstruction.
   AssumptionCache *AC;
@@ -432,13 +432,18 @@ public:
   PromoteMem2Reg(ArrayRef<AllocaInst *> Allocas, DominatorTree &DT,
                  AssumptionCache *AC)
       : Allocas(Allocas.begin(), Allocas.end()), DT(DT),
-        DIB(*DT.getRoot()->getParent()->getParent(), /*AllowUnresolved*/ false),
         AC(AC), SQ(DT.getRoot()->getDataLayout(),
                    nullptr, &DT, AC) {}
 
   void run();
 
 private:
+  DIBuilder &getDIB() {
+    if (!DIB)
+      DIB.emplace(*DT.getRoot()->getParent()->getParent(),
+                  /*AllowUnresolved*/ false);
+    return *DIB;
+  }
   void RemoveFromAllocasList(unsigned &AllocaIdx) {
     Allocas[AllocaIdx] = Allocas.back();
     Allocas.pop_back();
@@ -574,7 +579,8 @@ static void removeIntrinsicUsers(AllocaInst *AI) {
 static bool rewriteSingleStoreAlloca(
     AllocaInst *AI, AllocaInfo &Info, LargeBlockInfo &LBI, const DataLayout &DL,
     DominatorTree &DT, AssumptionCache *AC,
-    SmallPtrSet<DbgVariableRecord *, 8> *DVRAssignsToDelete) {
+    SmallPtrSet<DbgVariableRecord *, 8> *DVRAssignsToDelete,
+    std::optional<DIBuilder> &DIBOpt) {
   StoreInst *OnlyStore = Info.OnlyStore;
   Value *ReplVal = OnlyStore->getOperand(0);
   // Loads may either load the stored value or uninitialized memory (undef).
@@ -636,23 +642,27 @@ static bool rewriteSingleStoreAlloca(
   if (!Info.UsingBlocks.empty())
     return false; // If not, we'll have to fall back for the remainder.
 
-  DIBuilder DIB(*AI->getModule(), /*AllowUnresolved*/ false);
-  // Update assignment tracking info for the store we're going to delete.
-  Info.AssignmentTracking.updateForDeletedStore(Info.OnlyStore, DIB,
-                                                DVRAssignsToDelete);
+  if (!Info.AssignmentTracking.empty() || !Info.DPUsers.empty()) {
+    if (!DIBOpt)
+      DIBOpt.emplace(*AI->getModule(), /*AllowUnresolved*/ false);
+    DIBuilder &DIB = *DIBOpt;
+    // Update assignment tracking info for the store we're going to delete.
+    Info.AssignmentTracking.updateForDeletedStore(Info.OnlyStore, DIB,
+                                                  DVRAssignsToDelete);
 
-  // Record debuginfo for the store and remove the declaration's
-  // debuginfo.
-  for (DbgVariableRecord *DbgItem : Info.DPUsers) {
-    if (DbgItem->isAddressOfVariable()) {
-      ConvertDebugDeclareToDebugValue(DbgItem, Info.OnlyStore, DIB);
-      DbgItem->eraseFromParent();
-    } else if (DbgItem->isValueOfVariable() &&
-               DbgItem->getExpression()->startsWithDeref()) {
-      InsertDebugValueAtStoreLoc(DbgItem, Info.OnlyStore, DIB);
-      DbgItem->eraseFromParent();
-    } else if (DbgItem->getExpression()->startsWithDeref()) {
-      DbgItem->eraseFromParent();
+    // Record debuginfo for the store and remove the declaration's
+    // debuginfo.
+    for (DbgVariableRecord *DbgItem : Info.DPUsers) {
+      if (DbgItem->isAddressOfVariable()) {
+        ConvertDebugDeclareToDebugValue(DbgItem, Info.OnlyStore, DIB);
+        DbgItem->eraseFromParent();
+      } else if (DbgItem->isValueOfVariable() &&
+                 DbgItem->getExpression()->startsWithDeref()) {
+        InsertDebugValueAtStoreLoc(DbgItem, Info.OnlyStore, DIB);
+        DbgItem->eraseFromParent();
+      } else if (DbgItem->getExpression()->startsWithDeref()) {
+        DbgItem->eraseFromParent();
+      }
     }
   }
 
@@ -688,7 +698,8 @@ static bool promoteSingleBlockAlloca(
     const DataLayout &DL, DominatorTree &DT, AssumptionCache *AC,
     SmallPtrSet<DbgVariableRecord *, 8> *DVRAssignsToDelete,
     const DVRIndirectValuesAtStoreMap &DVRIndirectValuesAtStore,
-    const DVRIndirectValueLastStoreMap &DVRIndirectValueLastStore) {
+    const DVRIndirectValueLastStoreMap &DVRIndirectValueLastStore,
+    std::optional<DIBuilder> &DIBOpt) {
   // The trickiest case to handle is when we have large blocks. Because of this,
   // this code is optimized assuming that large blocks happen.  This does not
   // significantly pessimize the small block case.  This uses LargeBlockInfo to
@@ -773,25 +784,33 @@ static bool promoteSingleBlockAlloca(
   }
 
   // Remove the (now dead) stores and alloca.
-  DIBuilder DIB(*AI->getModule(), /*AllowUnresolved*/ false);
+  bool HasDebugWork = !Info.AssignmentTracking.empty() ||
+                      !Info.DPUsers.empty() ||
+                      !DVRIndirectValuesAtStore.empty();
+  if (HasDebugWork && !DIBOpt)
+    DIBOpt.emplace(*AI->getModule(), /*AllowUnresolved*/ false);
   while (!AI->use_empty()) {
     StoreInst *SI = cast<StoreInst>(AI->user_back());
-    // Update assignment tracking info for the store we're going to delete.
-    Info.AssignmentTracking.updateForDeletedStore(SI, DIB, DVRAssignsToDelete);
-    // Record debuginfo for the store before removing it.
-    for (DbgVariableRecord *DbgItem : Info.DPUsers) {
-      if (DbgItem->isAddressOfVariable()) {
-        ConvertDebugDeclareToDebugValue(DbgItem, SI, DIB);
-      } else if (DbgItem->isDbgDeclareValue() &&
-                 DbgItem->getExpression()->startsWithDeref()) {
-        // A #dbg_declare_value is converted to a #dbg_value at each store,
-        // with its deref stripped.
-        InsertDebugValueAtStoreLoc(DbgItem, SI, DIB);
+    if (HasDebugWork) {
+      DIBuilder &DIB = *DIBOpt;
+      // Update assignment tracking info for the store we're going to delete.
+      Info.AssignmentTracking.updateForDeletedStore(SI, DIB,
+                                                    DVRAssignsToDelete);
+      // Record debuginfo for the store before removing it.
+      for (DbgVariableRecord *DbgItem : Info.DPUsers) {
+        if (DbgItem->isAddressOfVariable()) {
+          ConvertDebugDeclareToDebugValue(DbgItem, SI, DIB);
+        } else if (DbgItem->isDbgDeclareValue() &&
+                   DbgItem->getExpression()->startsWithDeref()) {
+          // A #dbg_declare_value is converted to a #dbg_value at each store,
+          // with its deref stripped.
+          InsertDebugValueAtStoreLoc(DbgItem, SI, DIB);
+        }
       }
+      // Each live #dbg_value is cloned at each store with its deref stripped.
+      for (DbgVariableRecord *DbgItem : DVRIndirectValuesAtStore.lookup(SI))
+        InsertDebugValueAtStoreLoc(DbgItem, SI, DIB);
     }
-    // Each live #dbg_value is cloned at each store with its deref stripped.
-    for (DbgVariableRecord *DbgItem : DVRIndirectValuesAtStore.lookup(SI))
-      InsertDebugValueAtStoreLoc(DbgItem, SI, DIB);
 
     SI->eraseFromParent();
     LBI.deleteValue(SI);
@@ -897,8 +916,6 @@ void PromoteMem2Reg::run() {
   LargeBlockInfo LBI;
   ForwardIDFCalculator IDF(DT);
 
-  NoSignedZeros = F.getFnAttribute("no-signed-zeros-fp-math").getValueAsBool();
-
   // removeIntrinsicUsers inserts StoreInst(undef). A cache miss on
   // LBI.getInstructionIndex lookup causes a full O(|BB|) basic block rescan.
   // Doing all inserts in advance lets us capture all the new instructions in
@@ -933,7 +950,7 @@ void PromoteMem2Reg::run() {
     // it that are directly dominated by the definition with the value stored.
     if (Info.DefiningBlocks.size() == 1) {
       if (rewriteSingleStoreAlloca(AI, Info, LBI, SQ.DL, DT, AC,
-                                   &DVRAssignsToDelete)) {
+                                   &DVRAssignsToDelete, DIB)) {
         // The alloca has been processed, move on.
         RemoveFromAllocasList(AllocaNum);
         ++NumSingleStore;
@@ -946,7 +963,7 @@ void PromoteMem2Reg::run() {
     if (Info.OnlyUsedInOneBlock &&
         promoteSingleBlockAlloca(AI, Info, LBI, SQ.DL, DT, AC,
                                  &DVRAssignsToDelete, DVRIndirectValuesAtStore,
-                                 DVRIndirectValueLastStore)) {
+                                 DVRIndirectValueLastStore, DIB)) {
       // The alloca has been processed, move on.
       RemoveFromAllocasList(AllocaNum);
       continue;
@@ -996,6 +1013,7 @@ void PromoteMem2Reg::run() {
     cleanUpDbgAssigns();
     return; // All of the allocas must have been trivial!
   }
+  NoSignedZeros = F.getFnAttribute("no-signed-zeros-fp-math").getValueAsBool();
   LBI.clear();
 
   // Set the incoming values for the basic block to be null values for all of
@@ -1277,10 +1295,11 @@ void PromoteMem2Reg::RenamePass(BasicBlock *BB, BasicBlock *Pred) {
 
         // The currently active variable for this block is now the PHI.
         IncomingVals.set(AllocaNo, APN);
-        AllocaATInfo[AllocaNo].updateForNewPhi(APN, DIB);
+        if (!AllocaATInfo[AllocaNo].empty())
+          AllocaATInfo[AllocaNo].updateForNewPhi(APN, getDIB());
         for (DbgVariableRecord *DbgItem : AllocaDPUsers[AllocaNo])
           if (DbgItem->isAddressOfVariable())
-            ConvertDebugDeclareToDebugValue(DbgItem, APN, DIB);
+            ConvertDebugDeclareToDebugValue(DbgItem, APN, getDIB());
 
         // Get the next phi node.
         ++PNI;
@@ -1334,11 +1353,12 @@ void PromoteMem2Reg::RenamePass(BasicBlock *BB, BasicBlock *Pred) {
 
       // Record debuginfo for the store before removing it.
       IncomingLocs.set(AllocaNo, SI->getDebugLoc());
-      AllocaATInfo[AllocaNo].updateForDeletedStore(SI, DIB,
-                                                   &DVRAssignsToDelete);
+      if (!AllocaATInfo[AllocaNo].empty())
+        AllocaATInfo[AllocaNo].updateForDeletedStore(SI, getDIB(),
+                                                     &DVRAssignsToDelete);
       for (DbgVariableRecord *DbgItem : AllocaDPUsers[ai->second])
         if (DbgItem->isAddressOfVariable())
-          ConvertDebugDeclareToDebugValue(DbgItem, SI, DIB);
+          ConvertDebugDeclareToDebugValue(DbgItem, SI, getDIB());
       SI->eraseFromParent();
     }
   }
