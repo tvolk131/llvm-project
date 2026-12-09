@@ -2758,11 +2758,13 @@ BasicBlock *llvm::changeToInvokeAndSplitBasicBlock(CallInst *CI,
 }
 
 static bool markAliveBlocks(Function &F, SmallVectorImpl<bool> &Reachable,
-                            DomTreeUpdater *DTU, bool FoldInstsToUnreachable) {
-  SmallVector<BasicBlock*, 128> Worklist;
+                            DomTreeUpdater *DTU, bool FoldInstsToUnreachable,
+                            unsigned &NumReachable) {
+  SmallVector<BasicBlock *, 128> Worklist;
   BasicBlock *BB = &F.front();
   Worklist.push_back(BB);
   Reachable[BB->getNumber()] = true;
+  NumReachable = 1;
   bool Changed = false;
   do {
     BB = Worklist.pop_back_val();
@@ -2818,15 +2820,13 @@ static bool markAliveBlocks(Function &F, SmallVectorImpl<bool> &Reachable,
             Changed = true;
             break;
           }
-          if (CI->doesNotReturn() && !CI->isMustTailCall()) {
+          if (!isa<UnreachableInst>(CI->getNextNode()) &&
+              CI->doesNotReturn() && !CI->isMustTailCall()) {
             // If we found a call to a no-return function, insert an unreachable
-            // instruction after it.  Make sure there isn't *already* one there
-            // though.
-            if (!isa<UnreachableInst>(CI->getNextNode())) {
-              // Don't insert a call to llvm.trap right before the unreachable.
-              changeToUnreachable(CI->getNextNode(), false, DTU);
-              Changed = true;
-            }
+            // instruction after it.
+            // Don't insert a call to llvm.trap right before the unreachable.
+            changeToUnreachable(CI->getNextNode(), false, DTU);
+            Changed = true;
             break;
           }
         } else if (auto *SI = dyn_cast<StoreInst>(&I)) {
@@ -2950,6 +2950,7 @@ static bool markAliveBlocks(Function &F, SmallVectorImpl<bool> &Reachable,
       if (!Reachable[Successor->getNumber()]) {
         Worklist.push_back(Successor);
         Reachable[Successor->getNumber()] = true;
+        ++NumReachable;
       }
     }
   } while (!Worklist.empty());
@@ -2997,8 +2998,18 @@ Instruction *llvm::removeUnwindEdge(BasicBlock *BB, DomTreeUpdater *DTU) {
 bool llvm::removeUnreachableBlocks(Function &F, DomTreeUpdater *DTU,
                                    MemorySSAUpdater *MSSAU,
                                    bool FoldInstsToUnreachable) {
+  if (!FoldInstsToUnreachable && std::next(F.begin()) == F.end())
+    return false;
+
   SmallVector<bool, 16> Reachable(F.getMaxBlockNumber());
-  bool Changed = markAliveBlocks(F, Reachable, DTU, FoldInstsToUnreachable);
+  unsigned NumReachable = 0;
+  bool Changed =
+      markAliveBlocks(F, Reachable, DTU, FoldInstsToUnreachable, NumReachable);
+
+  // Every block number in [0, getMaxBlockNumber()) is unique, so if all
+  // numbers were reached then no block in F can be unreachable.
+  if (NumReachable == F.getMaxBlockNumber())
+    return Changed;
 
   // Are there any blocks left to actually delete?
   SmallSetVector<BasicBlock *, 8> BlocksToRemove;
