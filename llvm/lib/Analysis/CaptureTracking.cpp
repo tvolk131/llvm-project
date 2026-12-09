@@ -397,11 +397,12 @@ UseCaptureInfo llvm::DetermineUseCaptureKind(const Use &U, const Value *Base) {
 void llvm::PointerMayBeCaptured(const Value *V, CaptureTracker *Tracker,
                                 unsigned MaxUsesToExplore) {
   assert(V->getType()->isPointerTy() && "Capture is for pointers only!");
+  if (V->use_empty())
+    return;
   if (MaxUsesToExplore == 0)
     MaxUsesToExplore = DefaultMaxUsesToExplore;
 
   SmallVector<const Use *, 20> Worklist;
-  Worklist.reserve(getDefaultMaxUsesToExploreForCaptureTracking());
   SmallPtrSet<const Use *, 20> Visited;
 
   auto AddUses = [&](const Value *V) {
