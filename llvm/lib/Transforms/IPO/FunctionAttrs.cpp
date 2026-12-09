@@ -502,11 +502,10 @@ struct ArgumentGraphNode {
 };
 
 class ArgumentGraph {
-  // We store pointers to ArgumentGraphNode objects, so it's important that
-  // that they not move around upon insert.
-  using ArgumentMapTy = std::map<Argument *, ArgumentGraphNode>;
-
-  ArgumentMapTy ArgumentMap;
+  // We store pointers to ArgumentGraphNode objects, so allocate them in a
+  // SpecificBumpPtrAllocator for pointer stability without RB-tree overhead.
+  SpecificBumpPtrAllocator<ArgumentGraphNode> NodeAllocator;
+  SmallDenseMap<Argument *, ArgumentGraphNode *, 8> ArgumentMap;
 
   // There is no root node for the argument graph, in fact:
   //   void f(int *x, int *y) { if (...) f(x, y); }
@@ -521,15 +520,19 @@ public:
 
   using iterator = SmallVectorImpl<ArgumentGraphNode *>::iterator;
 
+  bool empty() const { return ArgumentMap.empty(); }
   iterator begin() { return SyntheticRoot.Uses.begin(); }
   iterator end() { return SyntheticRoot.Uses.end(); }
   ArgumentGraphNode *getEntryNode() { return &SyntheticRoot; }
 
   ArgumentGraphNode *operator[](Argument *A) {
-    ArgumentGraphNode &Node = ArgumentMap[A];
-    Node.Definition = A;
-    SyntheticRoot.Uses.push_back(&Node);
-    return &Node;
+    ArgumentGraphNode *&Node = ArgumentMap[A];
+    if (!Node) {
+      Node = new (NodeAllocator.Allocate()) ArgumentGraphNode();
+      Node->Definition = A;
+    }
+    SyntheticRoot.Uses.push_back(Node);
+    return Node;
   }
 };
 
@@ -627,7 +630,7 @@ struct ArgumentAccessInfo {
 
 /// A struct to wrap the argument use info per block.
 struct UsesPerBlockInfo {
-  SmallDenseMap<Instruction *, ArgumentAccessInfo, 4> Insts;
+  DenseMap<Instruction *, ArgumentAccessInfo> Insts;
   bool HasWrites = false;
   bool HasUnknownAccess = false;
 };
@@ -636,7 +639,7 @@ struct UsesPerBlockInfo {
 struct ArgumentUsesSummary {
   bool HasAnyWrite = false;
   bool HasWriteOutsideEntryBB = false;
-  SmallDenseMap<const BasicBlock *, UsesPerBlockInfo, 16> UsesPerBlock;
+  SmallDenseMap<const BasicBlock *, UsesPerBlockInfo, 4> UsesPerBlock;
 };
 
 ArgumentAccessInfo getArgumentAccessInfo(const Instruction *I,
@@ -759,10 +762,12 @@ ArgumentAccessInfo getArgumentAccessInfo(const Instruction *I,
 
 // Collect the uses of argument "A" in "F".
 ArgumentUsesSummary collectArgumentUsesPerBlock(Argument &A, Function &F) {
+  ArgumentUsesSummary Result;
+  if (A.use_empty())
+    return Result;
   auto &DL = F.getDataLayout();
   unsigned PointerSize =
       DL.getIndexSizeInBits(A.getType()->getPointerAddressSpace());
-  ArgumentUsesSummary Result;
 
   BasicBlock &EntryBB = F.getEntryBlock();
   SmallVector<ArgumentUse, 4> Worklist;
@@ -1346,6 +1351,9 @@ static void addArgumentAttrs(const IPOOptions &Opts, const SCCNodeSet &SCCNodes,
   // these nodes the final decision about whether they capture has already been
   // made.  If the definition doesn't have a 'nocapture' attribute by now, it
   // captures.
+
+  if (AG.empty())
+    return;
 
   for (scc_iterator<ArgumentGraph *> I = scc_begin(&AG); !I.isAtEnd(); ++I) {
     const std::vector<ArgumentGraphNode *> &ArgumentSCC = *I;
