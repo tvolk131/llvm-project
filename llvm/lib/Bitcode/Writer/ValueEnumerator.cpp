@@ -423,11 +423,13 @@ ValueEnumerator::ValueEnumerator(const Module &M,
     for (const Argument &A : F.args())
       EnumerateType(A.getType());
 
+    unsigned FnID = F.isDeclaration() ? 0 : getMetadataFunctionID(&F);
+
     // Enumerate metadata attached to this function.
     MDs.clear();
     F.getAllMetadata(MDs);
     for (const auto &I : MDs)
-      EnumerateMetadata(F.isDeclaration() ? nullptr : &F, I.second);
+      EnumerateMetadata(FnID, I.second);
 
     for (const BasicBlock &BB : F)
       for (const Instruction &I : BB) {
@@ -439,31 +441,31 @@ ValueEnumerator::ValueEnumerator(const Module &M,
           if (const auto *AL = dyn_cast<DIArgList>(MD)) {
             for (const auto *VAM : AL->getArgs()) {
               if (isa<ConstantAsMetadata>(VAM))
-                EnumerateMetadata(&F, VAM);
+                EnumerateMetadata(FnID, VAM);
             }
             return;
           }
 
           if (!isa<LocalAsMetadata>(MD))
-            EnumerateMetadata(&F, MD);
+            EnumerateMetadata(FnID, MD);
         };
 
         for (DbgRecord &DR : I.getDbgRecordRange()) {
           if (DbgLabelRecord *DLR = dyn_cast<DbgLabelRecord>(&DR)) {
-            EnumerateMetadata(&F, DLR->getLabel());
-            EnumerateMetadata(&F, &*DLR->getDebugLoc());
+            EnumerateMetadata(FnID, DLR->getLabel());
+            EnumerateMetadata(FnID, &*DLR->getDebugLoc());
             continue;
           }
           // Enumerate non-local location metadata.
           DbgVariableRecord &DVR = cast<DbgVariableRecord>(DR);
           EnumerateNonLocalValuesFromMetadata(DVR.getRawLocation());
-          EnumerateMetadata(&F, DVR.getExpression());
-          EnumerateMetadata(&F, DVR.getVariable());
-          EnumerateMetadata(&F, &*DVR.getDebugLoc());
+          EnumerateMetadata(FnID, DVR.getExpression());
+          EnumerateMetadata(FnID, DVR.getVariable());
+          EnumerateMetadata(FnID, &*DVR.getDebugLoc());
           if (DVR.isDbgAssign()) {
             EnumerateNonLocalValuesFromMetadata(DVR.getRawAddress());
-            EnumerateMetadata(&F, DVR.getAssignID());
-            EnumerateMetadata(&F, DVR.getAddressExpression());
+            EnumerateMetadata(FnID, DVR.getAssignID());
+            EnumerateMetadata(FnID, DVR.getAddressExpression());
           }
         }
         for (const Use &Op : I.operands()) {
@@ -488,16 +490,18 @@ ValueEnumerator::ValueEnumerator(const Module &M,
         }
 
         // Enumerate metadata attached with this instruction.
-        MDs.clear();
-        I.getAllMetadataOtherThanDebugLoc(MDs);
-        for (const auto &MD : MDs)
-          EnumerateMetadata(&F, MD.second);
+        if (I.hasMetadataOtherThanDebugLoc()) {
+          MDs.clear();
+          I.getAllMetadataOtherThanDebugLoc(MDs);
+          for (const auto &MD : MDs)
+            EnumerateMetadata(FnID, MD.second);
+        }
 
         // Don't enumerate the location directly -- it has a special record
         // type -- but enumerate its operands.
         if (DILocation *L = I.getDebugLoc())
           for (const Metadata *Op : L->operands())
-            EnumerateMetadata(&F, Op);
+            EnumerateMetadata(FnID, Op);
       }
   }
   for (const GlobalIFunc &GIF : M.ifuncs()) {
@@ -695,6 +699,10 @@ void ValueEnumerator::dropFunctionFromMetadata(
 }
 
 void ValueEnumerator::EnumerateMetadata(unsigned F, const Metadata *MD) {
+  const MDNode *N = enumerateMetadataImpl(F, MD);
+  if (!N)
+    return;
+
   // It's vital for reader efficiency that uniqued subgraphs are done in
   // post-order; it's expensive when their operands have forward references.
   // If a distinct node is referenced from a uniqued node, it'll be delayed
@@ -704,9 +712,7 @@ void ValueEnumerator::EnumerateMetadata(unsigned F, const Metadata *MD) {
   // Start by enumerating MD, and then work through its transitive operands in
   // post-order.  This requires a depth-first search.
   SmallVector<std::pair<const MDNode *, size_t>, 32> Worklist;
-
-  if (const MDNode *N = enumerateMetadataImpl(F, MD))
-    Worklist.push_back(std::make_pair(N, 0));
+  Worklist.push_back(std::make_pair(N, 0));
 
   // Fetching the MDNodes used by an MDFunctionLocalContext is expensive; if we
   // need to get them at all, do so once in this map and reuse as needed.
