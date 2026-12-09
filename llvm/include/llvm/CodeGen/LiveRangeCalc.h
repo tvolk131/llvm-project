@@ -63,6 +63,10 @@ class LiveRangeCalc {
   /// when switching live ranges.
   BitVector Seen;
 
+  /// Sparse list of block numbers set in Seen for O(touched) resets.
+  SmallVector<unsigned, 32> SeenBlocks;
+  bool SeenDense = false;
+
   /// Map LiveRange to sets of blocks (represented by bit vectors) that
   /// in the live range are defined on entry and undefined on entry.
   /// A block is defined on entry if there is a path from at least one of
@@ -228,7 +232,16 @@ public:
   /// VNI may be null only if MBB is a live-through block also passed to
   /// addLiveInBlock().
   void setLiveOutValue(MachineBasicBlock *MBB, VNInfo *VNI) {
-    Seen.set(MBB->getNumber());
+    unsigned Num = MBB->getNumber();
+    if (!Seen.test(Num)) {
+      Seen.set(Num);
+      if (!SeenDense) {
+        if (SeenBlocks.size() * 32 < Seen.size())
+          SeenBlocks.push_back(Num);
+        else
+          SeenDense = true;
+      }
+    }
     Map[MBB] = LiveOutPair(VNI, nullptr);
   }
 

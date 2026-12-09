@@ -38,10 +38,24 @@ static VNInfo UndefVNI(0xbad, SlotIndex());
 
 void LiveRangeCalc::resetLiveOutMap() {
   unsigned NumBlocks = MF->getNumBlockIDs();
-  Seen.clear();
-  Seen.resize(NumBlocks);
-  EntryInfos.clear();
-  Map.resize(NumBlocks);
+  if (Seen.size() < NumBlocks) {
+    Seen.clear();
+    Seen.resize(NumBlocks);
+    SeenBlocks.clear();
+    SeenDense = false;
+  } else if (SeenDense) {
+    Seen.reset();
+    SeenBlocks.clear();
+    SeenDense = false;
+  } else {
+    for (unsigned Num : SeenBlocks)
+      Seen.reset(Num);
+    SeenBlocks.clear();
+  }
+  if (!EntryInfos.empty())
+    EntryInfos.clear();
+  if (Map.size() < NumBlocks)
+    Map.resize(NumBlocks);
 }
 
 void LiveRangeCalc::reset(const MachineFunction *mf,
