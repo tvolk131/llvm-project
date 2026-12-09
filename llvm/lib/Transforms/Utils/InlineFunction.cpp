@@ -3000,13 +3000,15 @@ void llvm::InlineFunctionImpl(CallBase &CB, InlineFunctionInfo &IFI,
       return NewCall;
     };
 
-    // Clone return attributes on the callsite into the calls within the inlined
-    // function which feed into its return value.
-    AddReturnAttributes(CB, GetClonedCall);
+    if (InlinedFunctionInfo.ContainsCalls) {
+      // Clone return attributes on the callsite into the calls within the
+      // inlined function which feed into its return value.
+      AddReturnAttributes(CB, GetClonedCall);
 
-    // Clone attributes on the params of the callsite to calls within the
-    // inlined function which use the same param.
-    AddParamAndFnBasicAttributes(CB, GetClonedCall);
+      // Clone attributes on the params of the callsite to calls within the
+      // inlined function which use the same param.
+      AddParamAndFnBasicAttributes(CB, GetClonedCall);
+    }
 
     propagateMemProfMetadata(
         CalledFunc, CB, InlinedFunctionInfo.ContainsMemProfMetadata, VMap, ORE);
@@ -3026,17 +3028,19 @@ void llvm::InlineFunctionImpl(CallBase &CB, InlineFunctionInfo &IFI,
       }
     }
 
-    // Propagate inlined.from metadata for dontcall diagnostics.
-    PropagateInlinedFromMetadata(CB, CalledFunc->getName(), Caller->getName(),
-                                 FirstNewBlock, Caller->end());
+    if (InlinedFunctionInfo.ContainsCalls) {
+      // Propagate inlined.from metadata for dontcall diagnostics.
+      PropagateInlinedFromMetadata(CB, CalledFunc->getName(), Caller->getName(),
+                                   FirstNewBlock, Caller->end());
 
-    // Register any cloned assumptions.
-    if (IFI.GetAssumptionCache)
-      for (BasicBlock &NewBlock :
-           make_range(FirstNewBlock->getIterator(), Caller->end()))
-        for (Instruction &I : NewBlock)
-          if (auto *II = dyn_cast<AssumeInst>(&I))
-            IFI.GetAssumptionCache(*Caller).registerAssumption(II);
+      // Register any cloned assumptions.
+      if (IFI.GetAssumptionCache)
+        for (BasicBlock &NewBlock :
+             make_range(FirstNewBlock->getIterator(), Caller->end()))
+          for (Instruction &I : NewBlock)
+            if (auto *II = dyn_cast<AssumeInst>(&I))
+              IFI.GetAssumptionCache(*Caller).registerAssumption(II);
+    }
   }
 
   if (IFI.ConvergenceControlToken) {
