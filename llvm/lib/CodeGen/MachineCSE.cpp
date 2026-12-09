@@ -43,6 +43,7 @@
 #include "llvm/Support/Allocator.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/RecyclingAllocator.h"
+#include <deque>
 #include "llvm/Support/raw_ostream.h"
 #include <cassert>
 #include <iterator>
@@ -89,12 +90,12 @@ private:
   using PhysDefVector = SmallVector<std::pair<unsigned, Register>, 2>;
 
   unsigned LookAheadLimit = 0;
-  DenseMap<MachineBasicBlock *, ScopeType *> ScopeMap;
+  std::deque<ScopeType> ScopeStack;
   DenseMap<MachineInstr *, MachineBasicBlock *, MachineInstrExpressionTrait>
       PREMap;
   ScopedHTType VNT;
   SmallVector<MachineInstr *, 64> Exps;
-  unsigned CurrVN = 0;
+  unsigned CurrVN = 1;
 
   bool PerformTrivialCopyPropagation(MachineInstr *MI, MachineBasicBlock *MBB);
   bool isPhysDefTriviallyDead(MCRegister Reg,
@@ -169,7 +170,6 @@ bool MachineCSEImpl::PerformTrivialCopyPropagation(MachineInstr *MI,
     Register Reg = MO.getReg();
     if (!Reg.isVirtual())
       continue;
-    bool OnlyOneUse = MRI->hasOneNonDBGUse(Reg);
     MachineInstr *DefMI = MRI->getVRegDef(Reg);
     if (!DefMI || !DefMI->isCopy())
       continue;
@@ -192,6 +192,7 @@ bool MachineCSEImpl::PerformTrivialCopyPropagation(MachineInstr *MI,
       continue;
     if (!MRI->constrainRegAttrs(SrcReg, Reg))
       continue;
+    bool OnlyOneUse = MRI->hasOneNonDBGUse(Reg);
     LLVM_DEBUG(dbgs() << "Coalescing: " << *DefMI);
     LLVM_DEBUG(dbgs() << "***     to: " << *MI);
 
@@ -505,16 +506,13 @@ bool MachineCSEImpl::isProfitableToCSE(Register CSReg, Register Reg,
 
 void MachineCSEImpl::EnterScope(MachineBasicBlock *MBB) {
   LLVM_DEBUG(dbgs() << "Entering: " << MBB->getName() << '\n');
-  ScopeType *Scope = new ScopeType(VNT);
-  ScopeMap[MBB] = Scope;
+  ScopeStack.emplace_back(VNT);
 }
 
 void MachineCSEImpl::ExitScope(MachineBasicBlock *MBB) {
   LLVM_DEBUG(dbgs() << "Exiting: " << MBB->getName() << '\n');
-  auto SI = ScopeMap.find(MBB);
-  assert(SI != ScopeMap.end());
-  delete SI->second;
-  ScopeMap.erase(SI);
+  assert(!ScopeStack.empty());
+  ScopeStack.pop_back();
 }
 
 bool MachineCSEImpl::ProcessBlockCSE(MachineBasicBlock *MBB) {
@@ -538,7 +536,8 @@ bool MachineCSEImpl::ProcessBlockCSE(MachineBasicBlock *MBB) {
     if (!isCSECandidate(&MI))
       continue;
 
-    bool FoundCSE = VNT.count(&MI);
+    unsigned CSVN = VNT.lookup(&MI);
+    bool FoundCSE = CSVN != 0;
     if (!FoundCSE) {
       // Using trivial copy propagation to find more CSE opportunities.
       if (PerformTrivialCopyPropagation(&MI, MBB)) {
@@ -549,7 +548,8 @@ bool MachineCSEImpl::ProcessBlockCSE(MachineBasicBlock *MBB) {
           continue;
 
         // Try again to see if CSE is possible.
-        FoundCSE = VNT.count(&MI);
+        CSVN = VNT.lookup(&MI);
+        FoundCSE = CSVN != 0;
       }
     }
 
@@ -558,7 +558,8 @@ bool MachineCSEImpl::ProcessBlockCSE(MachineBasicBlock *MBB) {
     if (!FoundCSE && MI.isCommutable()) {
       if (MachineInstr *NewMI = TII->commuteInstruction(MI)) {
         Commuted = true;
-        FoundCSE = VNT.count(NewMI);
+        CSVN = VNT.lookup(NewMI);
+        FoundCSE = CSVN != 0;
         if (NewMI != &MI) {
           // New instruction. It doesn't need to be kept.
           NewMI->eraseFromParent();
@@ -586,8 +587,7 @@ bool MachineCSEImpl::ProcessBlockCSE(MachineBasicBlock *MBB) {
       // This can never be the case if the instruction both uses and
       // defines the same physical register, which was detected above.
       if (!PhysUseDef) {
-        unsigned CSVN = VNT.lookup(&MI);
-        MachineInstr *CSMI = Exps[CSVN];
+        MachineInstr *CSMI = Exps[CSVN - 1];
         if (PhysRegDefsReach(CSMI, &MI, PhysRefs, PhysDefs, CrossMBBPhysDef))
           FoundCSE = true;
       }
@@ -600,8 +600,7 @@ bool MachineCSEImpl::ProcessBlockCSE(MachineBasicBlock *MBB) {
     }
 
     // Found a common subexpression, eliminate it.
-    unsigned CSVN = VNT.lookup(&MI);
-    MachineInstr *CSMI = Exps[CSVN];
+    MachineInstr *CSMI = Exps[CSVN - 1];
     LLVM_DEBUG(dbgs() << "Examining: " << MI);
     LLVM_DEBUG(dbgs() << "*** Found a common subexpression: " << *CSMI);
 
@@ -773,7 +772,7 @@ bool MachineCSEImpl::PerformCSE(MachineDomTreeNode *Node) {
   SmallVector<MachineDomTreeNode*, 8> WorkList;
   DenseMap<MachineDomTreeNode*, unsigned> OpenChildren;
 
-  CurrVN = 0;
+  CurrVN = 1;
 
   // Perform a DFS walk to determine the order of visit.
   WorkList.push_back(Node);
@@ -934,7 +933,7 @@ bool MachineCSEImpl::isProfitableToHoistInto(MachineBasicBlock *CandidateBB,
 }
 
 void MachineCSEImpl::releaseMemory() {
-  ScopeMap.clear();
+  ScopeStack.clear();
   PREMap.clear();
   Exps.clear();
 }
