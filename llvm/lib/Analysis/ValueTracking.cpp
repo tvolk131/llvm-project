@@ -5817,12 +5817,21 @@ const Value *llvm::getUnderlyingObject(const Value *V, unsigned MaxLookup,
 void llvm::getUnderlyingObjects(const Value *V,
                                 SmallVectorImpl<const Value *> &Objects,
                                 const LoopInfo *LI, unsigned MaxLookup) {
+  const Value *First = getUnderlyingObject(V, MaxLookup);
+  if (!isa<SelectInst, PHINode>(First)) {
+    Objects.push_back(First);
+    return;
+  }
+
   SmallPtrSet<const Value *, 4> Visited;
   SmallVector<const Value *, 4> Worklist;
-  Worklist.push_back(V);
+  Worklist.push_back(First);
+  bool IsFirst = true;
   do {
     const Value *P = Worklist.pop_back_val();
-    P = getUnderlyingObject(P, MaxLookup);
+    if (!IsFirst)
+      P = getUnderlyingObject(P, MaxLookup);
+    IsFirst = false;
 
     if (!Visited.insert(P).second)
       continue;
@@ -5860,15 +5869,18 @@ const Value *llvm::getUnderlyingObjectAggressive(const Value *V,
                                                  bool MustPreserveProvenance) {
   const unsigned MaxVisited = 8;
 
-  SmallPtrSet<const Value *, 8> Visited;
-  SmallVector<const Value *, 8> Worklist;
-  Worklist.push_back(V);
-  const Value *Object = nullptr;
   // Used as fallback if we can't find a common underlying object through
   // recursion.
-  bool First = true;
   const Value *FirstObject =
       getUnderlyingObject(V, MaxLookupSearchDepth, MustPreserveProvenance);
+  if (!isa<SelectInst, PHINode>(FirstObject))
+    return FirstObject;
+
+  SmallPtrSet<const Value *, 8> Visited;
+  SmallVector<const Value *, 8> Worklist;
+  Worklist.push_back(FirstObject);
+  const Value *Object = nullptr;
+  bool First = true;
   do {
     const Value *P = Worklist.pop_back_val();
     P = First ? FirstObject

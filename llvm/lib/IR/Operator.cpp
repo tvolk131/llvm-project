@@ -133,6 +133,16 @@ bool GEPOperator::accumulateConstantOffset(
   assert(Offset.getBitWidth() ==
              DL.getIndexSizeInBits(getPointerAddressSpace()) &&
          "The offset bit width does not match DL specification.");
+  // Fast path for canonical getelementptr i8 form without copying indices.
+  if (getSourceElementType()->isIntegerTy(8) && getNumOperands() > 1 &&
+      !ExternalAnalysis) {
+    auto *CI = dyn_cast<ConstantInt>(getOperand(1));
+    if (CI && CI->getType()->isIntegerTy()) {
+      Offset += CI->getValue().sextOrTrunc(Offset.getBitWidth());
+      return true;
+    }
+    return false;
+  }
   SmallVector<const Value *> Index(llvm::drop_begin(operand_values()));
   return GEPOperator::accumulateConstantOffset(getSourceElementType(), Index,
                                                DL, Offset, ExternalAnalysis);
