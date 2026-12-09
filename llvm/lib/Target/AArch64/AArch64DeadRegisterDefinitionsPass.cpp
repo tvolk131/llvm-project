@@ -120,6 +120,28 @@ static bool atomicReadDroppedOnZero(unsigned Opcode) {
 void AArch64DeadRegisterDefinitionsImpl::processMachineBasicBlock(
     MachineBasicBlock &MBB) {
   for (MachineInstr &MI : MBB) {
+    const MCInstrDesc &Desc = MI.getDesc();
+    int NumDefs = Desc.getNumDefs();
+    if (NumDefs == 0)
+      continue;
+
+    // Fast pre-check: find the first dead virtual register def before running
+    // the full-operand scans (usesFrameIndex, definesRegister(XZR/WZR)) and
+    // atomic opcode checks.
+    int FirstDeadDef = -1;
+    for (int I = 0; I != NumDefs; ++I) {
+      MachineOperand &MO = MI.getOperand(I);
+      if (!MO.isReg() || !MO.isDef())
+        continue;
+      Register Reg = MO.getReg();
+      if (Reg.isVirtual() && (MO.isDead() || MRI->use_nodbg_empty(Reg))) {
+        FirstDeadDef = I;
+        break;
+      }
+    }
+    if (FirstDeadDef < 0)
+      continue;
+
     if (usesFrameIndex(MI)) {
       // We need to skip this instruction because while it appears to have a
       // dead def it uses a frame index which might expand into a multi
@@ -137,13 +159,13 @@ void AArch64DeadRegisterDefinitionsImpl::processMachineBasicBlock(
       continue;
     }
 
-    if (atomicBarrierDroppedOnZero(MI.getOpcode()) || atomicReadDroppedOnZero(MI.getOpcode())) {
+    if (atomicBarrierDroppedOnZero(MI.getOpcode()) ||
+        atomicReadDroppedOnZero(MI.getOpcode())) {
       LLVM_DEBUG(dbgs() << "    Ignoring, semantics change with xzr/wzr.\n");
       continue;
     }
 
-    const MCInstrDesc &Desc = MI.getDesc();
-    for (int I = 0, E = Desc.getNumDefs(); I != E; ++I) {
+    for (int I = FirstDeadDef; I != NumDefs; ++I) {
       MachineOperand &MO = MI.getOperand(I);
       if (!MO.isReg() || !MO.isDef())
         continue;
