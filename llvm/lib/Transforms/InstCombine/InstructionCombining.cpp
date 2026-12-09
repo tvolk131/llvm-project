@@ -6002,6 +6002,18 @@ class AliasScopeTracker {
   // Record, for each disjoint-scope domain \p ScopeList uses, which of its
   // scopes are used by \p ScopeList, adding to a running intersection.
   void recordDisjointDomainScopes(const MDNode *ScopeList) {
+    bool HasDisjoint = false;
+    for (const MDOperand &MDOperand : ScopeList->operands()) {
+      const auto *MDScope = cast<MDNode>(MDOperand);
+      const MDNode *Domain = AliasScopeNode(MDScope).getDomain();
+      if (AliasScopeDomainNode(Domain).hasDisjointScopes()) {
+        HasDisjoint = true;
+        break;
+      }
+    }
+    if (!HasDisjoint)
+      return;
+
     SmallDenseMap<const MDNode *, SmallPtrSet<const MDNode *, 4>, 4> UsedScopes;
     for (const MDOperand &MDOperand : ScopeList->operands()) {
       const auto *MDScope = cast<MDNode>(MDOperand);
@@ -6085,10 +6097,10 @@ public:
 /// whose condition is a known constant, we only visit the reachable successors.
 bool InstCombinerImpl::prepareWorklist(Function &F) {
   bool MadeIRChange = false;
-  SmallPtrSet<BasicBlock *, 32> LiveBlocks;
+  SmallVector<bool, 32> LiveBlocks(F.getMaxBlockNumber());
   SmallVector<Instruction *, 128> InstrsForInstructionWorklist;
   DenseMap<Constant *, Constant *> FoldedConstants;
-  AliasScopeTracker SeenAliasScopes;
+  bool HasNoAliasScopeDecls = false;
 
   auto HandleOnlyLiveSuccessor = [&](BasicBlock *BB, BasicBlock *LiveSucc) {
     for (BasicBlock *Succ : successors(BB))
@@ -6102,13 +6114,14 @@ bool InstCombinerImpl::prepareWorklist(Function &F) {
   };
 
   for (BasicBlock *BB : RPOT) {
-    if (!BB->isEntryBlock() && all_of(predecessors(BB), [&](BasicBlock *Pred) {
+    if (!DeadEdges.empty() && !BB->isEntryBlock() &&
+        all_of(predecessors(BB), [&](BasicBlock *Pred) {
           return DeadEdges.contains({Pred, BB}) || DT.dominates(BB, Pred);
         })) {
       HandleOnlyLiveSuccessor(BB, nullptr);
       continue;
     }
-    LiveBlocks.insert(BB);
+    LiveBlocks[BB->getNumber()] = true;
 
     for (Instruction &Inst : llvm::make_early_inc_range(*BB)) {
       // ConstantProp instruction if trivially constant.
@@ -6155,7 +6168,8 @@ bool InstCombinerImpl::prepareWorklist(Function &F) {
       // provides no value for the optimization.
       if (!isa<PseudoProbeInst>(Inst)) {
         InstrsForInstructionWorklist.push_back(&Inst);
-        SeenAliasScopes.analyse(&Inst);
+        if (!HasNoAliasScopeDecls && isa<NoAliasScopeDeclInst>(Inst))
+          HasNoAliasScopeDecls = true;
       }
     }
 
@@ -6191,7 +6205,7 @@ bool InstCombinerImpl::prepareWorklist(Function &F) {
   // instcombine code from having to deal with some bad special cases, and
   // reduces use counts of instructions.
   for (BasicBlock &BB : F) {
-    if (LiveBlocks.count(&BB))
+    if (LiveBlocks[BB.getNumber()])
       continue;
 
     unsigned NumDeadInstInBB;
@@ -6199,6 +6213,15 @@ bool InstCombinerImpl::prepareWorklist(Function &F) {
 
     MadeIRChange |= NumDeadInstInBB != 0;
     NumDeadInst += NumDeadInstInBB;
+  }
+
+  // Only analyse alias scopes if the function actually contains a
+  // noalias.scope.decl intrinsic that could be dead.
+  std::optional<AliasScopeTracker> SeenAliasScopes;
+  if (HasNoAliasScopeDecls) {
+    SeenAliasScopes.emplace();
+    for (Instruction *Inst : InstrsForInstructionWorklist)
+      SeenAliasScopes->analyse(Inst);
   }
 
   // Once we've found all of the instructions to add to instcombine's worklist,
@@ -6210,8 +6233,9 @@ bool InstCombinerImpl::prepareWorklist(Function &F) {
   for (Instruction *Inst : reverse(InstrsForInstructionWorklist)) {
     // DCE instruction if trivially dead. As we iterate in reverse program
     // order here, we will clean up whole chains of dead instructions.
-    if (isInstructionTriviallyDead(Inst, &TLI) ||
-        SeenAliasScopes.isNoAliasScopeDeclDead(Inst)) {
+    if ((Inst->use_empty() && isInstructionTriviallyDead(Inst, &TLI)) ||
+        (HasNoAliasScopeDecls &&
+         SeenAliasScopes->isNoAliasScopeDeclDead(Inst))) {
       ++NumDeadInst;
       LLVM_DEBUG(dbgs() << "IC: DCE: " << *Inst << '\n');
       salvageDebugInfo(*Inst);
