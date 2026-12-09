@@ -912,25 +912,12 @@ void PMDataManager::removeNotPreservedAnalysis(Pass *P,
     return;
 
   const AnalysisUsage::VectorType &PreservedSet = AnUsage.getPreservedSet();
-  SmallVector<DenseMap<AnalysisID, Pass *> *, 8> Maps = {&AvailableAnalysis};
-  // Check inherited analysis also. If P is not preserving analysis
-  // provided by parent manager then remove it here.
-  for (DenseMap<AnalysisID, Pass *> *IA : InheritedAnalysis)
-    if (IA)
-      Maps.push_back(IA);
-  // Prune every map from a single remove_if call site. The instantiated
-  // DenseMap::remove_if is a local function; sharing it across more than one
-  // call site makes the inliner emit it out of line, which adds a call in this
-  // hot per-pass path. A single call site keeps it inlined here.
-  for (DenseMap<AnalysisID, Pass *> *M : Maps) {
-    // These maps are usually empty here, but a DenseMap keeps its grown bucket
-    // array after the entries are erased, so remove_if would still scan all
-    // those empty buckets. Skip it.
-    if (M->empty())
-      continue;
+  auto PruneMap = [&](DenseMap<AnalysisID, Pass *> *M) {
+    if (!M || M->empty())
+      return;
     M->remove_if([&](const auto &Entry) {
       if (Entry.second->getAsImmutablePass() != nullptr ||
-          is_contained(PreservedSet, Entry.first))
+          (!PreservedSet.empty() && is_contained(PreservedSet, Entry.first)))
         return false;
       // Remove this analysis
       if (PassDebugging >= Details) {
@@ -940,7 +927,10 @@ void PMDataManager::removeNotPreservedAnalysis(Pass *P,
       }
       return true;
     });
-  }
+  };
+  PruneMap(&AvailableAnalysis);
+  for (DenseMap<AnalysisID, Pass *> *IA : InheritedAnalysis)
+    PruneMap(IA);
 }
 
 /// Remove analysis passes that are not used any longer
@@ -1504,7 +1494,6 @@ bool FPPassManager::runOnFunction(Function &F) {
     verifyPreservedAnalysis(FP);
     if (LocalChanged)
       removeNotPreservedAnalysis(FP, *AnUsage);
-    recordAvailableAnalysis(FP);
 
     // Re-check schedule epoch and size after FP->runOnFunction() in case a
     // pass dynamically modified the pass schedule.
@@ -1521,7 +1510,19 @@ bool FPPassManager::runOnFunction(Function &F) {
       TPM->collectLastUses(Info.LastUses, FP);
       Info.LastUsesComputed = true;
     }
-    freeDeadPasses(FP, Info.LastUses, Name, ON_FUNCTION_MSG);
+
+    // Fast path: when FP is its own sole last user, skip inserting FP into
+    // AvailableAnalysis only to erase it immediately in freePass().
+    if (Info.LastUses.size() == 1 && Info.LastUses[0] == FP &&
+        PassDebugging < Details) {
+      dumpPassInfo(FP, FREEING_MSG, ON_FUNCTION_MSG, Name);
+      PassManagerPrettyStackEntry X(FP);
+      TimeRegion PassTimer(getPassTimer(FP));
+      FP->releaseMemory();
+    } else {
+      recordAvailableAnalysis(FP);
+      freeDeadPasses(FP, Info.LastUses, Name, ON_FUNCTION_MSG);
+    }
   }
 
   return Changed;
