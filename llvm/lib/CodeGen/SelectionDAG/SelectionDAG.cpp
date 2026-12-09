@@ -1180,7 +1180,7 @@ void SDDbgInfo::add(SDDbgValue *V, bool isParameter) {
       DbgValMap[Node].push_back(V);
 }
 
-void SDDbgInfo::erase(const SDNode *Node) {
+void SDDbgInfo::eraseImpl(const SDNode *Node) {
   DbgValMapType::iterator I = DbgValMap.find(Node);
   if (I == DbgValMap.end())
     return;
@@ -1482,8 +1482,15 @@ const BasicBlock *SelectionDAG::getBasicBlock() const {
 void SelectionDAG::allnodes_clear() {
   assert(&*AllNodes.begin() == &EntryNode);
   AllNodes.remove(AllNodes.begin());
-  while (!AllNodes.empty())
-    DeallocateNode(&AllNodes.front());
+  // allnodes_clear() is only called from clear() and ~SelectionDAG(), both of
+  // which immediately reset/destroy OperandRecycler, OperandAllocator, SDEI,
+  // and DbgInfo. Skip per-node operand unlinking and map erasures here.
+  while (!AllNodes.empty()) {
+    SDNode *N = AllNodes.remove(&AllNodes.front());
+    NodeAllocator.Deallocate(N);
+    __asan_unpoison_memory_region(&N->NodeType, sizeof(N->NodeType));
+    N->NodeType = ISD::DELETED_NODE;
+  }
 #ifndef NDEBUG
   NextPersistentId = 0;
 #endif
