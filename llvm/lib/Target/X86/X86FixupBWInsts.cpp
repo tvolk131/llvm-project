@@ -536,16 +536,18 @@ void X86FixupBWInstImpl::eliminateRedundantExtends(MachineBasicBlock &MBB) {
     // Clear what this instruction overwrites. Two 32 bit registers never
     // overlap, so a definition can only invalidate the one it is a sub or
     // super register of.
-    for (const MachineOperand &MO : MI.operands()) {
-      if (MO.isRegMask()) {
-        SmallVector<MCRegister, 4> Clobbered;
-        for (auto &KnownReg : Known)
-          if (MO.clobbersPhysReg(KnownReg.first))
-            Clobbered.push_back(KnownReg.first);
-        for (MCRegister Reg : Clobbered)
-          Known.erase(Reg);
-      } else if (MO.isReg() && MO.isDef()) {
-        Known.erase(getX86SubSuperRegister(MO.getReg().asMCReg(), 32));
+    if (!Known.empty()) {
+      for (const MachineOperand &MO : MI.operands()) {
+        if (MO.isRegMask()) {
+          SmallVector<MCRegister, 4> Clobbered;
+          for (auto &KnownReg : Known)
+            if (MO.clobbersPhysReg(KnownReg.first))
+              Clobbered.push_back(KnownReg.first);
+          for (MCRegister Reg : Clobbered)
+            Known.erase(Reg);
+        } else if (MO.isReg() && MO.isDef()) {
+          Known.erase(getX86SubSuperRegister(MO.getReg().asMCReg(), 32));
+        }
       }
     }
 
@@ -558,46 +560,72 @@ void X86FixupBWInstImpl::eliminateRedundantExtends(MachineBasicBlock &MBB) {
 
 void X86FixupBWInstImpl::processBasicBlock(MachineFunction &MF,
                                            MachineBasicBlock &MBB) {
-
-  // This algorithm doesn't delete the instructions it is replacing
-  // right away.  By leaving the existing instructions in place, the
-  // register liveness information doesn't change, and this makes the
-  // analysis that goes on be better than if the replaced instructions
-  // were immediately removed.
-  //
-  // This algorithm always creates a replacement instruction
-  // and notes that and the original in a data structure, until the
-  // whole BB has been analyzed.  This keeps the replacement instructions
-  // from making it seem as if the larger register might be live.
-  SmallVector<std::pair<MachineInstr *, MachineInstr *>, 8> MIReplacements;
-
-  // Start computing liveness for this block. We iterate from the end to be able
-  // to update this for each instruction.
-  LiveUnits.clear();
-  // We run after PEI, so we need to AddPristinesAndCSRs.
-  LiveUnits.addLiveOuts(MBB);
-
-  OptForSize = llvm::shouldOptimizeForSize(&MBB, PSI, MBFI);
-
-  for (MachineInstr &MI : llvm::reverse(MBB)) {
-    if (MachineInstr *NewMI = tryReplaceInstr(&MI, MBB))
-      MIReplacements.push_back(std::make_pair(&MI, NewMI));
-
-    // We're done with this instruction, update liveness for the next one.
-    if (!MI.isDebugInstr())
-      LiveUnits.stepBackward(MI);
+  // Fast pre-scan: avoid computing LiveRegUnits and stepping backward through
+  // blocks that have no candidate byte/word instructions, and stop the
+  // backward walk at the first candidate instruction.
+  const MachineInstr *FirstBWCandidate = nullptr;
+  bool HasReducibleExtend = false;
+  for (const MachineInstr &MI : MBB) {
+    switch (MI.getOpcode()) {
+    case X86::MOV8rm:
+    case X86::MOV16rm:
+    case X86::MOV8rr:
+    case X86::MOV16rr:
+    case X86::MOVSX16rr8:
+    case X86::MOVSX16rm8:
+    case X86::MOVZX16rr8:
+    case X86::MOVZX16rm8:
+      if (!FirstBWCandidate)
+        FirstBWCandidate = &MI;
+      break;
+    case X86::MOVZX32rr8:
+    case X86::MOVZX32rr16:
+    case X86::MOVSX32rr8:
+    case X86::MOVSX32rr16:
+      HasReducibleExtend = true;
+      break;
+    default:
+      break;
+    }
   }
 
-  while (!MIReplacements.empty()) {
-    MachineInstr *MI = MIReplacements.back().first;
-    MachineInstr *NewMI = MIReplacements.back().second;
-    MIReplacements.pop_back();
-    MBB.insert(MI, NewMI);
-    MBB.erase(MI);
+  bool MadeReplacements = false;
+  if (FirstBWCandidate) {
+    SmallVector<std::pair<MachineInstr *, MachineInstr *>, 8> MIReplacements;
+
+    // Start computing liveness for this block. We iterate from the end to be
+    // able to update this for each instruction.
+    LiveUnits.clear();
+    // We run after PEI, so we need to AddPristinesAndCSRs.
+    LiveUnits.addLiveOuts(MBB);
+
+    OptForSize = llvm::shouldOptimizeForSize(&MBB, PSI, MBFI);
+
+    for (MachineInstr &MI : llvm::reverse(MBB)) {
+      if (MachineInstr *NewMI = tryReplaceInstr(&MI, MBB))
+        MIReplacements.push_back(std::make_pair(&MI, NewMI));
+
+      if (&MI == FirstBWCandidate)
+        break;
+
+      // We're done with this instruction, update liveness for the next one.
+      if (!MI.isDebugInstr())
+        LiveUnits.stepBackward(MI);
+    }
+
+    MadeReplacements = !MIReplacements.empty();
+    while (!MIReplacements.empty()) {
+      MachineInstr *MI = MIReplacements.back().first;
+      MachineInstr *NewMI = MIReplacements.back().second;
+      MIReplacements.pop_back();
+      MBB.insert(MI, NewMI);
+      MBB.erase(MI);
+    }
   }
 
   // Finally, clean up any extends made redundant by widening.
-  eliminateRedundantExtends(MBB);
+  if (HasReducibleExtend || MadeReplacements)
+    eliminateRedundantExtends(MBB);
 }
 
 bool X86FixupBWInstLegacy::runOnMachineFunction(MachineFunction &MF) {
