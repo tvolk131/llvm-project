@@ -176,7 +176,15 @@ public:
 
   /// Invalidate all DbgValues attached to the node and remove
   /// it from the Node-to-DbgValues map.
-  LLVM_ABI void erase(const SDNode *Node);
+  void erase(const SDNode *Node) {
+    if (!DbgValMap.empty())
+      eraseImpl(Node);
+  }
+
+private:
+  LLVM_ABI void eraseImpl(const SDNode *Node);
+
+public:
 
   void clear() {
     DbgValMap.clear();
