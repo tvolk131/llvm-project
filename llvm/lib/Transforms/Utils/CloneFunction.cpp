@@ -675,12 +675,14 @@ void PruningFunctionCloner::CloneBlock(
       // a mapping to the new value. Non-constant operands may be incomplete at
       // this stage, thus instruction simplification is performed after
       // processing phi-nodes.
-      if (Value *V = ConstantFoldInstruction(
-              NewInst, BB->getDataLayout())) {
-        if (isInstructionTriviallyDead(NewInst)) {
-          VMap[&*II] = V;
-          NewInst->eraseFromParent();
-          continue;
+      if ((NewInst->getNumOperands() == 0 ||
+           isa<Constant>(NewInst->getOperand(0)))) {
+        if (Value *V = ConstantFoldInstruction(NewInst, BB->getDataLayout())) {
+          if (isInstructionTriviallyDead(NewInst)) {
+            VMap[&*II] = V;
+            NewInst->eraseFromParent();
+            continue;
+          }
         }
       }
     }
@@ -962,6 +964,8 @@ void llvm::CloneAndPruneIntoFromInst(Function *NewFunc, const Function *OldFunc,
   // newly-cloned instructions.
   const DataLayout &DL = NewFunc->getDataLayout();
   for (const BasicBlock &BB : *OldFunc) {
+    if (!VMap.count(&BB))
+      continue;
     for (const Instruction &I : BB) {
       auto *NewI = dyn_cast_or_null<Instruction>(VMap.lookup(&I));
       if (!NewI)
@@ -991,9 +995,11 @@ void llvm::CloneAndPruneIntoFromInst(Function *NewFunc, const Function *OldFunc,
   // replaced by empty metadata. This would signal later cleanup passes to
   // remove the debug records, potentially causing incorrect locations.
   Function::iterator Begin = cast<BasicBlock>(VMap[StartingBB])->getIterator();
+  Module *M = NewFunc->getParent();
   for (BasicBlock &BB : make_range(Begin, NewFunc->end())) {
     for (Instruction &I : BB) {
-      Mapper.remapDbgRecordRange(I.getModule(), I.getDbgRecordRange());
+      if (I.hasDbgRecords())
+        Mapper.remapDbgRecordRange(M, I.getDbgRecordRange());
     }
   }
 
