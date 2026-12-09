@@ -1023,14 +1023,11 @@ static Instruction *replaceGEPIdxWithZero(InstCombinerImpl &IC, Value *Ptr,
 }
 
 static bool canSimplifyNullStoreOrGEP(StoreInst &SI) {
-  if (NullPointerIsDefined(SI.getFunction(), SI.getPointerAddressSpace()))
-    return false;
-
   auto *Ptr = SI.getPointerOperand();
   if (GetElementPtrInst *GEPI = dyn_cast<GetElementPtrInst>(Ptr))
     Ptr = GEPI->getOperand(0);
-  return (isa<ConstantPointerNull>(Ptr) &&
-          !NullPointerIsDefined(SI.getFunction(), SI.getPointerAddressSpace()));
+  return isa<ConstantPointerNull>(Ptr) &&
+         !NullPointerIsDefined(SI.getFunction(), SI.getPointerAddressSpace());
 }
 
 static bool canSimplifyNullLoadOrGEP(LoadInst &LI, Value *Op) {
@@ -1240,7 +1237,8 @@ Instruction *InstCombinerImpl::visitLoadInst(LoadInst &LI) {
   if (Instruction *Res = foldLoadOfSelectOfConstPtrs(LI, DL))
     return Res;
 
-  if (!NullPointerIsDefined(LI.getFunction(), LI.getPointerAddressSpace()))
+  if (isa<SelectInst, GEPOperator, PHINode>(Op) &&
+      !NullPointerIsDefined(LI.getFunction(), LI.getPointerAddressSpace()))
     if (Value *V = simplifyNonNullOperand(Op, /*UseProvenance=*/true))
       return replaceOperand(LI, 0, V);
 
@@ -1649,7 +1647,8 @@ Instruction *InstCombinerImpl::visitStoreInst(StoreInst &SI) {
         SI, 0,
         ConstantExpr::getBitCast(C, Type::getIntFromByteType(C->getType())));
 
-  if (!NullPointerIsDefined(SI.getFunction(), SI.getPointerAddressSpace()))
+  if (isa<SelectInst, GEPOperator, PHINode>(Ptr) &&
+      !NullPointerIsDefined(SI.getFunction(), SI.getPointerAddressSpace()))
     if (Value *V = simplifyNonNullOperand(Ptr, /*UseProvenance=*/true))
       return replaceOperand(SI, 1, V);
 

@@ -5354,11 +5354,10 @@ Instruction *InstCombinerImpl::visitCallBase(CallBase &Call) {
 
     // Try to fold a call that is side-effect free into a phi operand.
     // Intrinsics with select/phi are already handled in visitCallInst.
-    if (!isa<IntrinsicInst>(CI))
+    if (!isa<IntrinsicInst>(CI) && !CI->mayHaveSideEffects())
       for (auto *Phi : make_isa_range<PHINode>(CI->args()))
-        if (!CI->mayHaveSideEffects())
-          if (Instruction *R = foldOpIntoPhi(*CI, Phi))
-            return R;
+        if (Instruction *R = foldOpIntoPhi(*CI, Phi))
+          return R;
   }
 
   if (!Call.use_empty() && !Call.isMustTailCall())
@@ -5372,7 +5371,8 @@ Instruction *InstCombinerImpl::visitCallBase(CallBase &Call) {
 
   // Drop unnecessary callee_type metadata from calls that were converted
   // into direct calls.
-  if (Call.getMetadata(LLVMContext::MD_callee_type) && !Call.isIndirectCall()) {
+  if (!Call.isIndirectCall() && Call.hasMetadataOtherThanDebugLoc() &&
+      Call.getMetadata(LLVMContext::MD_callee_type)) {
     Call.setMetadata(LLVMContext::MD_callee_type, nullptr);
     Changed = true;
   }
