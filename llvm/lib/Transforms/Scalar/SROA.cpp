@@ -5127,7 +5127,10 @@ static Slice *findOverlappingCopySlice(Slice &S,
     return nullptr;
   }
   // Check if there's a slice that corresponds to J that overlaps this slice
-  for (Slice *JS : SliceMap[J]) {
+  auto It = SliceMap.find(J);
+  if (It == SliceMap.end())
+    return nullptr;
+  for (Slice *JS : It->second) {
     if (S.beginOffset() > JS->beginOffset() &&
         S.beginOffset() < JS->endOffset())
       return JS;
@@ -5166,6 +5169,19 @@ static Slice *findOverlappingCopySlice(Slice &S,
 bool SROA::presplitLoadsAndStores(AllocaInst &AI, AllocaSlices &AS) {
   LLVM_DEBUG(dbgs() << "Pre-splitting loads and stores\n");
 
+  if (AS.end() - AS.begin() < 2)
+    return false;
+  bool HasSplittableLoadOrStore = false;
+  for (const Slice &S : AS) {
+    if (S.isSplittable() &&
+        isa<LoadInst, StoreInst>(S.getUse()->getUser())) {
+      HasSplittableLoadOrStore = true;
+      break;
+    }
+  }
+  if (!HasSplittableLoadOrStore)
+    return false;
+
   // Track the loads and stores which are candidates for pre-splitting here, in
   // the order they first appear during the partition scan. These give stable
   // iteration order and a basis for tracking which loads and stores we
@@ -5199,13 +5215,22 @@ bool SROA::presplitLoadsAndStores(AllocaInst &AI, AllocaSlices &AS) {
   LLVM_DEBUG(dbgs() << "  Searching for candidate loads and stores\n");
   for (auto &P : AS.partitions()) {
     InstructionSliceMap SliceMap;
-    for (Slice &S : P) {
-      SliceMap[cast<Instruction>(S.getUse()->getUser())].insert(&S);
-    }
+    bool SliceMapBuilt = false;
+    auto EnsureSliceMap = [&]() {
+      if (SliceMapBuilt)
+        return;
+      SliceMapBuilt = true;
+      for (Slice &PS : P)
+        SliceMap[cast<Instruction>(PS.getUse()->getUser())].insert(&PS);
+    };
     for (Slice &S : P) {
       Instruction *I = cast<Instruction>(S.getUse()->getUser());
       bool ExtendsPastPartitionEnd = S.endOffset() > P.endOffset();
-      Slice *CopyOverlap = findOverlappingCopySlice(S, SliceMap);
+      Slice *CopyOverlap = nullptr;
+      if (S.isSplittable()) {
+        EnsureSliceMap();
+        CopyOverlap = findOverlappingCopySlice(S, SliceMap);
+      }
       if (!S.isSplittable() || (!ExtendsPastPartitionEnd && !CopyOverlap)) {
         // If this is a load we have to track that it can't participate in any
         // pre-splitting. If this is a store of a load we have to track that
@@ -6130,43 +6155,64 @@ bool SROA::splitAlloca(AllocaInst &AI, AllocaSlices &AS) {
   // can ignore every slice except the first (the begin offset will already be
   // handled as the begin offset of the set, and the end offset we know is not a
   // splittable offset as it's inside the first slice of the set).
-  SparseBitVector<> SplittableOffset;
-  uint64_t CurBegin = 0, CurEnd = 0;
-  for (Slice &S : AS) {
-    // Check if we have a new set of slices
-    if (S.beginOffset() > CurBegin || S.endOffset() > CurEnd) {
-      // If the start isn't inside the previous set it's splittable
-      if (S.beginOffset() >= CurEnd) {
-        SplittableOffset.set(S.beginOffset());
-      }
-      // If the previous end is inside this slice then remove it
-      if (CurEnd > S.beginOffset() && CurEnd < S.endOffset()) {
-        SplittableOffset.reset(CurEnd);
-      }
-      CurBegin = S.beginOffset();
-      // If the end offset isn't inside the previous set it's splittable. We
-      // also don't update the end offset in that case, as the next set may also
-      // be inside the previous set.
-      if (S.endOffset() > CurEnd) {
-        CurEnd = S.endOffset();
-        SplittableOffset.set(CurEnd);
-      }
+  // Fast path: only construct SparseBitVector<> when there is both a
+  // splittable load/store and at least one partially overlapping slice.
+  bool HasSplittableLS = false;
+  bool HasPartialOverlap = false;
+  uint64_t ScanBegin = 0, ScanEnd = 0;
+  for (const Slice &S : AS) {
+    if (!HasSplittableLS && S.isSplittable() &&
+        isa<LoadInst, StoreInst>(S.getUse()->getUser()))
+      HasSplittableLS = true;
+    if (S.beginOffset() < ScanEnd &&
+        (S.beginOffset() != ScanBegin || S.endOffset() != ScanEnd))
+      HasPartialOverlap = true;
+    if (S.beginOffset() > ScanBegin || S.endOffset() > ScanEnd) {
+      ScanBegin = S.beginOffset();
+      if (S.endOffset() > ScanEnd)
+        ScanEnd = S.endOffset();
     }
   }
 
-  for (Slice &S : AS) {
-    if (!S.isSplittable())
-      continue;
+  if (HasSplittableLS && HasPartialOverlap) {
+    SparseBitVector<> SplittableOffset;
+    uint64_t CurBegin = 0, CurEnd = 0;
+    for (Slice &S : AS) {
+      // Check if we have a new set of slices
+      if (S.beginOffset() > CurBegin || S.endOffset() > CurEnd) {
+        // If the start isn't inside the previous set it's splittable
+        if (S.beginOffset() >= CurEnd) {
+          SplittableOffset.set(S.beginOffset());
+        }
+        // If the previous end is inside this slice then remove it
+        if (CurEnd > S.beginOffset() && CurEnd < S.endOffset()) {
+          SplittableOffset.reset(CurEnd);
+        }
+        CurBegin = S.beginOffset();
+        // If the end offset isn't inside the previous set it's splittable. We
+        // also don't update the end offset in that case, as the next set may
+        // also be inside the previous set.
+        if (S.endOffset() > CurEnd) {
+          CurEnd = S.endOffset();
+          SplittableOffset.set(CurEnd);
+        }
+      }
+    }
 
-    if ((S.beginOffset() > AllocaSize ||
-         SplittableOffset.test(S.beginOffset())) &&
-        (S.endOffset() > AllocaSize || SplittableOffset.test(S.endOffset())))
-      continue;
+    for (Slice &S : AS) {
+      if (!S.isSplittable())
+        continue;
 
-    if (isa<LoadInst>(S.getUse()->getUser()) ||
-        isa<StoreInst>(S.getUse()->getUser())) {
-      S.makeUnsplittable();
-      IsSorted = false;
+      if ((S.beginOffset() > AllocaSize ||
+           SplittableOffset.test(S.beginOffset())) &&
+          (S.endOffset() > AllocaSize || SplittableOffset.test(S.endOffset())))
+        continue;
+
+      if (isa<LoadInst>(S.getUse()->getUser()) ||
+          isa<StoreInst>(S.getUse()->getUser())) {
+        S.makeUnsplittable();
+        IsSorted = false;
+      }
     }
   }
 
@@ -6299,9 +6345,11 @@ bool SROA::splitAlloca(AllocaInst &AI, AllocaSlices &AS) {
 
   // Migrate debug information from the old alloca to the new alloca(s)
   // and the individual partitions.
-  for_each(findDVRDeclares(&AI), MigrateOne);
-  for_each(findDVRValues(&AI), MigrateOne);
-  for_each(at::getDVRAssignmentMarkers(&AI), MigrateOne);
+  if (!Fragments.empty()) {
+    for_each(findDVRDeclares(&AI), MigrateOne);
+    for_each(findDVRValues(&AI), MigrateOne);
+    for_each(at::getDVRAssignmentMarkers(&AI), MigrateOne);
+  }
 
   return Changed;
 }
