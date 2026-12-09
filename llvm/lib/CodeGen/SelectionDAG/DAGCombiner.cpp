@@ -1839,6 +1839,7 @@ void DAGCombiner::Run(CombineLevel AtLevel) {
   HandleSDNode Dummy(DAG.getRoot());
 
   // While we have a valid worklist entry node, try to combine it.
+  SmallSetVector<SDNode *, 16> UpdatedNodes;
   while (SDNode *N = getNextWorklistEntry()) {
     // If N has no uses, it is dead.  Make sure to revisit all N's operands once
     // N is deleted from the DAG, since they too may now be dead or may have a
@@ -1851,7 +1852,8 @@ void DAGCombiner::Run(CombineLevel AtLevel) {
     // If this combine is running after legalizing the DAG, re-legalize any
     // nodes pulled off the worklist.
     if (LegalDAG) {
-      SmallSetVector<SDNode *, 16> UpdatedNodes;
+      if (!UpdatedNodes.empty())
+        UpdatedNodes.clear();
       bool NIsValid = DAG.LegalizeOp(N, UpdatedNodes);
 
       for (SDNode *LN : UpdatedNodes)
@@ -22305,13 +22307,15 @@ StoreSDNode *DAGCombiner::getUniqueStoreFeeding(LoadSDNode *LD,
   SmallVector<SDValue, 8> Aliases;
   if (Chain.getOpcode() == ISD::TokenFactor) {
     // Look for unique store within the TokenFactor.
+    std::optional<BaseIndexOffset> BasePtrLD;
     for (SDValue Op : Chain->ops()) {
       StoreSDNode *Store = dyn_cast<StoreSDNode>(Op.getNode());
       if (!Store)
         continue;
-      BaseIndexOffset BasePtrLD = BaseIndexOffset::match(LD, DAG);
+      if (!BasePtrLD)
+        BasePtrLD = BaseIndexOffset::match(LD, DAG);
       BaseIndexOffset BasePtrST = BaseIndexOffset::match(Store, DAG);
-      if (!BasePtrST.equalBaseIndex(BasePtrLD, DAG, Offset))
+      if (!BasePtrST.equalBaseIndex(*BasePtrLD, DAG, Offset))
         continue;
       // Make sure the store is not aliased with any nodes in TokenFactor.
       GatherAllAliases(Store, Chain, Aliases);
