@@ -1648,32 +1648,38 @@ unsigned Value::getMetadataIndex() const {
 }
 
 MDNode *Value::getMetadata(StringRef Kind) const {
+  if (!getMetadataIndex())
+    return nullptr;
   unsigned KindID = getContext().getMDKindID(Kind);
   return getMetadataImpl(KindID);
 }
 
 MDNode *Value::getMetadataImpl(unsigned KindID) const {
-  const LLVMContext &Ctx = getContext();
   unsigned Idx = getMetadataIndex();
-  while (Idx) {
-    const MDAttachment &A = Ctx.pImpl->Metadatas[Idx];
+  if (!Idx)
+    return nullptr;
+  const MDAttachment *Metadatas = getContext().pImpl->Metadatas.data();
+  do {
+    const MDAttachment &A = Metadatas[Idx];
     if (A.MDKind == KindID)
       return A.Node;
     Idx = A.Next;
-  }
+  } while (Idx);
   return nullptr;
 }
 
 void GlobalObject::getMetadata(unsigned KindID,
                                SmallVectorImpl<MDNode *> &MDs) const {
-  const LLVMContext &Ctx = getContext();
   unsigned Idx = MetadataIndex;
-  while (Idx) {
-    const MDAttachment &A = Ctx.pImpl->Metadatas[Idx];
+  if (!Idx)
+    return;
+  const MDAttachment *Metadatas = getContext().pImpl->Metadatas.data();
+  do {
+    const MDAttachment &A = Metadatas[Idx];
     if (A.MDKind == KindID)
       MDs.push_back(A.Node);
     Idx = A.Next;
-  }
+  } while (Idx);
   // We store metadata in reverse order, so reverse for output.
   std::reverse(MDs.begin(), MDs.end());
 }
