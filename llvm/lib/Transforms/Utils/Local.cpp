@@ -3307,7 +3307,7 @@ struct BitPart {
 
   /// The "provenance" of each bit. Provenance[A] = B means that bit A
   /// in Provider becomes bit B in the result of this expression.
-  SmallVector<int8_t, 32> Provenance; // int8_t means max size is i128.
+  SmallVector<int8_t, 64> Provenance; // int8_t means max size is i128.
 
   enum { Unset = -1 };
 };
@@ -3333,67 +3333,70 @@ struct BitPart {
 /// constant masks must be splatted across all elements.
 ///
 /// To avoid revisiting values, the BitPart results are memoized into the
-/// provided map. To avoid unnecessary copying of BitParts, BitParts are
-/// constructed in-place in the \c BPS map. Because of this \c BPS needs to
-/// store BitParts objects, not pointers. As we need the concept of a nullptr
-/// BitParts (Value has been analyzed and the analysis failed), we use an
-/// Optional type instead to provide the same functionality.
-///
-/// Because we pass around references into \c BPS, we must use a container that
-/// does not invalidate internal references (std::map instead of DenseMap).
-static const std::optional<BitPart> &
+/// provided map. \c BPS maps each visited Value to an index in \c BitParts
+/// (or -1 if analysis failed).
+static int
 collectBitParts(Value *V, bool MatchBSwaps, bool MatchBitReversals,
-                std::map<Value *, std::optional<BitPart>> &BPS, int Depth,
+                SmallDenseMap<Value *, int, 8> &BPS,
+                SmallVectorImpl<BitPart> &BitParts, int Depth,
                 bool &FoundRoot) {
-  auto [I, Inserted] = BPS.try_emplace(V);
+  auto [I, Inserted] = BPS.try_emplace(V, -1);
   if (!Inserted)
     return I->second;
 
-  auto &Result = I->second;
   auto BitWidth = V->getType()->getScalarSizeInBits();
 
   // Can't do integer/elements > 128 bits.
   if (BitWidth > 128)
-    return Result;
+    return -1;
 
   // Prevent stack overflow by limiting the recursion depth
   if (Depth == BitPartRecursionMaxDepth) {
     LLVM_DEBUG(dbgs() << "collectBitParts max recursion depth reached.\n");
-    return Result;
+    return -1;
   }
 
-  if (auto *I = dyn_cast<Instruction>(V)) {
+  auto Store = [&](BitPart &&BP) -> int {
+    int Idx = static_cast<int>(BitParts.size());
+    BitParts.push_back(std::move(BP));
+    BPS[V] = Idx;
+    return Idx;
+  };
+
+  if (auto *Inst = dyn_cast<Instruction>(V)) {
     Value *X, *Y;
     const APInt *C;
 
     // If this is an or instruction, it may be an inner node of the bswap.
     if (match(V, m_Or(m_Value(X), m_Value(Y)))) {
       // Check we have both sources and they are from the same provider.
-      const auto &A = collectBitParts(X, MatchBSwaps, MatchBitReversals, BPS,
-                                      Depth + 1, FoundRoot);
-      if (!A || !A->Provider)
-        return Result;
+      int AIdx = collectBitParts(X, MatchBSwaps, MatchBitReversals, BPS,
+                                 BitParts, Depth + 1, FoundRoot);
+      if (AIdx < 0 || !BitParts[AIdx].Provider)
+        return -1;
 
-      const auto &B = collectBitParts(Y, MatchBSwaps, MatchBitReversals, BPS,
-                                      Depth + 1, FoundRoot);
-      if (!B || A->Provider != B->Provider)
-        return Result;
+      int BIdx = collectBitParts(Y, MatchBSwaps, MatchBitReversals, BPS,
+                                 BitParts, Depth + 1, FoundRoot);
+      if (BIdx < 0 || BitParts[AIdx].Provider != BitParts[BIdx].Provider)
+        return -1;
 
+      const BitPart &A = BitParts[AIdx];
+      const BitPart &B = BitParts[BIdx];
       // Try and merge the two together.
-      Result = BitPart(A->Provider, BitWidth);
+      BitPart Result(A.Provider, BitWidth);
       for (unsigned BitIdx = 0; BitIdx < BitWidth; ++BitIdx) {
-        if (A->Provenance[BitIdx] != BitPart::Unset &&
-            B->Provenance[BitIdx] != BitPart::Unset &&
-            A->Provenance[BitIdx] != B->Provenance[BitIdx])
-          return Result = std::nullopt;
+        if (A.Provenance[BitIdx] != BitPart::Unset &&
+            B.Provenance[BitIdx] != BitPart::Unset &&
+            A.Provenance[BitIdx] != B.Provenance[BitIdx])
+          return -1;
 
-        if (A->Provenance[BitIdx] == BitPart::Unset)
-          Result->Provenance[BitIdx] = B->Provenance[BitIdx];
+        if (A.Provenance[BitIdx] == BitPart::Unset)
+          Result.Provenance[BitIdx] = B.Provenance[BitIdx];
         else
-          Result->Provenance[BitIdx] = A->Provenance[BitIdx];
+          Result.Provenance[BitIdx] = A.Provenance[BitIdx];
       }
 
-      return Result;
+      return Store(std::move(Result));
     }
 
     // If this is a logical shift by a constant, recurse then shift the result.
@@ -3402,21 +3405,21 @@ collectBitParts(Value *V, bool MatchBSwaps, bool MatchBitReversals,
 
       // Ensure the shift amount is defined.
       if (BitShift.uge(BitWidth))
-        return Result;
+        return -1;
 
       // For bswap-only, limit shift amounts to whole bytes, for an early exit.
       if (!MatchBitReversals && (BitShift.getZExtValue() % 8) != 0)
-        return Result;
+        return -1;
 
-      const auto &Res = collectBitParts(X, MatchBSwaps, MatchBitReversals, BPS,
-                                        Depth + 1, FoundRoot);
-      if (!Res)
-        return Result;
-      Result = Res;
+      int ResIdx = collectBitParts(X, MatchBSwaps, MatchBitReversals, BPS,
+                                   BitParts, Depth + 1, FoundRoot);
+      if (ResIdx < 0)
+        return -1;
+      BitPart Result = BitParts[ResIdx];
 
       // Perform the "shift" on BitProvenance.
-      auto &P = Result->Provenance;
-      if (I->getOpcode() == Instruction::Shl) {
+      auto &P = Result.Provenance;
+      if (Inst->getOpcode() == Instruction::Shl) {
         P.erase(std::prev(P.end(), BitShift.getZExtValue()), P.end());
         P.insert(P.begin(), BitShift.getZExtValue(), BitPart::Unset);
       } else {
@@ -3424,7 +3427,7 @@ collectBitParts(Value *V, bool MatchBSwaps, bool MatchBitReversals,
         P.insert(P.end(), BitShift.getZExtValue(), BitPart::Unset);
       }
 
-      return Result;
+      return Store(std::move(Result));
     }
 
     // If this is a logical 'and' with a mask that clears bits, recurse then
@@ -3436,80 +3439,84 @@ collectBitParts(Value *V, bool MatchBSwaps, bool MatchBitReversals,
       // early exit.
       unsigned NumMaskedBits = AndMask.popcount();
       if (!MatchBitReversals && (NumMaskedBits % 8) != 0)
-        return Result;
+        return -1;
 
-      const auto &Res = collectBitParts(X, MatchBSwaps, MatchBitReversals, BPS,
-                                        Depth + 1, FoundRoot);
-      if (!Res)
-        return Result;
-      Result = Res;
+      int ResIdx = collectBitParts(X, MatchBSwaps, MatchBitReversals, BPS,
+                                   BitParts, Depth + 1, FoundRoot);
+      if (ResIdx < 0)
+        return -1;
+      BitPart Result = BitParts[ResIdx];
 
       for (unsigned BitIdx = 0; BitIdx < BitWidth; ++BitIdx)
         // If the AndMask is zero for this bit, clear the bit.
         if (AndMask[BitIdx] == 0)
-          Result->Provenance[BitIdx] = BitPart::Unset;
-      return Result;
+          Result.Provenance[BitIdx] = BitPart::Unset;
+      return Store(std::move(Result));
     }
 
     // If this is a zext instruction zero extend the result.
     if (match(V, m_ZExt(m_Value(X)))) {
-      const auto &Res = collectBitParts(X, MatchBSwaps, MatchBitReversals, BPS,
-                                        Depth + 1, FoundRoot);
-      if (!Res)
-        return Result;
+      int ResIdx = collectBitParts(X, MatchBSwaps, MatchBitReversals, BPS,
+                                   BitParts, Depth + 1, FoundRoot);
+      if (ResIdx < 0)
+        return -1;
 
-      Result = BitPart(Res->Provider, BitWidth);
+      const BitPart &Res = BitParts[ResIdx];
+      BitPart Result(Res.Provider, BitWidth);
       auto NarrowBitWidth = X->getType()->getScalarSizeInBits();
       for (unsigned BitIdx = 0; BitIdx < NarrowBitWidth; ++BitIdx)
-        Result->Provenance[BitIdx] = Res->Provenance[BitIdx];
+        Result.Provenance[BitIdx] = Res.Provenance[BitIdx];
       for (unsigned BitIdx = NarrowBitWidth; BitIdx < BitWidth; ++BitIdx)
-        Result->Provenance[BitIdx] = BitPart::Unset;
-      return Result;
+        Result.Provenance[BitIdx] = BitPart::Unset;
+      return Store(std::move(Result));
     }
 
     // If this is a truncate instruction, extract the lower bits.
     if (match(V, m_Trunc(m_Value(X)))) {
-      const auto &Res = collectBitParts(X, MatchBSwaps, MatchBitReversals, BPS,
-                                        Depth + 1, FoundRoot);
-      if (!Res)
-        return Result;
+      int ResIdx = collectBitParts(X, MatchBSwaps, MatchBitReversals, BPS,
+                                   BitParts, Depth + 1, FoundRoot);
+      if (ResIdx < 0)
+        return -1;
 
-      Result = BitPart(Res->Provider, BitWidth);
+      const BitPart &Res = BitParts[ResIdx];
+      BitPart Result(Res.Provider, BitWidth);
       for (unsigned BitIdx = 0; BitIdx < BitWidth; ++BitIdx)
-        Result->Provenance[BitIdx] = Res->Provenance[BitIdx];
-      return Result;
+        Result.Provenance[BitIdx] = Res.Provenance[BitIdx];
+      return Store(std::move(Result));
     }
 
     // BITREVERSE - most likely due to us previously matching a partial
     // bitreverse.
     if (match(V, m_BitReverse(m_Value(X)))) {
-      const auto &Res = collectBitParts(X, MatchBSwaps, MatchBitReversals, BPS,
-                                        Depth + 1, FoundRoot);
-      if (!Res)
-        return Result;
+      int ResIdx = collectBitParts(X, MatchBSwaps, MatchBitReversals, BPS,
+                                   BitParts, Depth + 1, FoundRoot);
+      if (ResIdx < 0)
+        return -1;
 
-      Result = BitPart(Res->Provider, BitWidth);
+      const BitPart &Res = BitParts[ResIdx];
+      BitPart Result(Res.Provider, BitWidth);
       for (unsigned BitIdx = 0; BitIdx < BitWidth; ++BitIdx)
-        Result->Provenance[(BitWidth - 1) - BitIdx] = Res->Provenance[BitIdx];
-      return Result;
+        Result.Provenance[(BitWidth - 1) - BitIdx] = Res.Provenance[BitIdx];
+      return Store(std::move(Result));
     }
 
     // BSWAP - most likely due to us previously matching a partial bswap.
     if (match(V, m_BSwap(m_Value(X)))) {
-      const auto &Res = collectBitParts(X, MatchBSwaps, MatchBitReversals, BPS,
-                                        Depth + 1, FoundRoot);
-      if (!Res)
-        return Result;
+      int ResIdx = collectBitParts(X, MatchBSwaps, MatchBitReversals, BPS,
+                                   BitParts, Depth + 1, FoundRoot);
+      if (ResIdx < 0)
+        return -1;
 
+      const BitPart &Res = BitParts[ResIdx];
       unsigned ByteWidth = BitWidth / 8;
-      Result = BitPart(Res->Provider, BitWidth);
+      BitPart Result(Res.Provider, BitWidth);
       for (unsigned ByteIdx = 0; ByteIdx < ByteWidth; ++ByteIdx) {
         unsigned ByteBitOfs = ByteIdx * 8;
         for (unsigned BitIdx = 0; BitIdx < 8; ++BitIdx)
-          Result->Provenance[(BitWidth - 8 - ByteBitOfs) + BitIdx] =
-              Res->Provenance[ByteBitOfs + BitIdx];
+          Result.Provenance[(BitWidth - 8 - ByteBitOfs) + BitIdx] =
+              Res.Provenance[ByteBitOfs + BitIdx];
       }
-      return Result;
+      return Store(std::move(Result));
     }
 
     // Funnel 'double' shifts take 3 operands, 2 inputs and the shift
@@ -3520,46 +3527,48 @@ collectBitParts(Value *V, bool MatchBSwaps, bool MatchBitReversals,
         match(V, m_FShr(m_Value(X), m_Value(Y), m_APInt(C)))) {
       // We can treat fshr as a fshl by flipping the modulo amount.
       unsigned ModAmt = C->urem(BitWidth);
-      if (cast<IntrinsicInst>(I)->getIntrinsicID() == Intrinsic::fshr)
+      if (cast<IntrinsicInst>(Inst)->getIntrinsicID() == Intrinsic::fshr)
         ModAmt = BitWidth - ModAmt;
 
       // For bswap-only, limit shift amounts to whole bytes, for an early exit.
       if (!MatchBitReversals && (ModAmt % 8) != 0)
-        return Result;
+        return -1;
 
       // Check we have both sources and they are from the same provider.
-      const auto &LHS = collectBitParts(X, MatchBSwaps, MatchBitReversals, BPS,
-                                        Depth + 1, FoundRoot);
-      if (!LHS || !LHS->Provider)
-        return Result;
+      int LHSIdx = collectBitParts(X, MatchBSwaps, MatchBitReversals, BPS,
+                                   BitParts, Depth + 1, FoundRoot);
+      if (LHSIdx < 0 || !BitParts[LHSIdx].Provider)
+        return -1;
 
-      const auto &RHS = collectBitParts(Y, MatchBSwaps, MatchBitReversals, BPS,
-                                        Depth + 1, FoundRoot);
-      if (!RHS || LHS->Provider != RHS->Provider)
-        return Result;
+      int RHSIdx = collectBitParts(Y, MatchBSwaps, MatchBitReversals, BPS,
+                                   BitParts, Depth + 1, FoundRoot);
+      if (RHSIdx < 0 || BitParts[LHSIdx].Provider != BitParts[RHSIdx].Provider)
+        return -1;
 
+      const BitPart &LHS = BitParts[LHSIdx];
+      const BitPart &RHS = BitParts[RHSIdx];
       unsigned StartBitRHS = BitWidth - ModAmt;
-      Result = BitPart(LHS->Provider, BitWidth);
+      BitPart Result(LHS.Provider, BitWidth);
       for (unsigned BitIdx = 0; BitIdx < StartBitRHS; ++BitIdx)
-        Result->Provenance[BitIdx + ModAmt] = LHS->Provenance[BitIdx];
+        Result.Provenance[BitIdx + ModAmt] = LHS.Provenance[BitIdx];
       for (unsigned BitIdx = 0; BitIdx < ModAmt; ++BitIdx)
-        Result->Provenance[BitIdx] = RHS->Provenance[BitIdx + StartBitRHS];
-      return Result;
+        Result.Provenance[BitIdx] = RHS.Provenance[BitIdx + StartBitRHS];
+      return Store(std::move(Result));
     }
   }
 
   // If we've already found a root input value then we're never going to merge
   // these back together.
   if (FoundRoot)
-    return Result;
+    return -1;
 
   // Okay, we got to something that isn't a shift, 'or', 'and', etc. This must
   // be the root input value to the bswap/bitreverse.
   FoundRoot = true;
-  Result = BitPart(V, BitWidth);
+  BitPart Result(V, BitWidth);
   for (unsigned BitIdx = 0; BitIdx < BitWidth; ++BitIdx)
-    Result->Provenance[BitIdx] = BitIdx;
-  return Result;
+    Result.Provenance[BitIdx] = BitIdx;
+  return Store(std::move(Result));
 }
 
 static bool bitTransformIsCorrectForBSwap(unsigned From, unsigned To,
@@ -3595,12 +3604,14 @@ bool llvm::recognizeBSwapOrBitReverseIdiom(
 
   // Try to find all the pieces corresponding to the bswap.
   bool FoundRoot = false;
-  std::map<Value *, std::optional<BitPart>> BPS;
-  const auto &Res =
-      collectBitParts(I, MatchBSwaps, MatchBitReversals, BPS, 0, FoundRoot);
-  if (!Res)
+  SmallDenseMap<Value *, int, 8> BPS;
+  SmallVector<BitPart, 8> BitParts;
+  int ResIdx = collectBitParts(I, MatchBSwaps, MatchBitReversals, BPS, BitParts,
+                               0, FoundRoot);
+  if (ResIdx < 0)
     return false;
-  ArrayRef<int8_t> BitProvenance = Res->Provenance;
+  const BitPart &Res = BitParts[ResIdx];
+  ArrayRef<int8_t> BitProvenance = Res.Provenance;
   assert(all_of(BitProvenance,
                 [](int8_t I) { return I == BitPart::Unset || 0 <= I; }) &&
          "Illegal bit provenance index");
@@ -3649,7 +3660,7 @@ bool llvm::recognizeBSwapOrBitReverseIdiom(
 
   Function *F =
       Intrinsic::getOrInsertDeclaration(I->getModule(), Intrin, DemandedTy);
-  Value *Provider = Res->Provider;
+  Value *Provider = Res.Provider;
 
   // We may need to truncate the provider.
   if (DemandedTy != Provider->getType()) {
