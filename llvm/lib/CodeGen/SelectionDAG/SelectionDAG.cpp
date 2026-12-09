@@ -3680,18 +3680,24 @@ KnownBits SelectionDAG::computeKnownBits(SDValue Op, const APInt &DemandedElts,
   }
   case ISD::AND:
     Known = computeKnownBits(Op.getOperand(1), DemandedElts, Depth + 1);
+    if (Known.isZero())
+      break;
     Known2 = computeKnownBits(Op.getOperand(0), DemandedElts, Depth + 1);
 
     Known &= Known2;
     break;
   case ISD::OR:
     Known = computeKnownBits(Op.getOperand(1), DemandedElts, Depth + 1);
+    if (Known.isAllOnes())
+      break;
     Known2 = computeKnownBits(Op.getOperand(0), DemandedElts, Depth + 1);
 
     Known |= Known2;
     break;
   case ISD::XOR:
     Known = computeKnownBits(Op.getOperand(1), DemandedElts, Depth + 1);
+    if (Known.isUnknown())
+      break;
     Known2 = computeKnownBits(Op.getOperand(0), DemandedElts, Depth + 1);
 
     Known ^= Known2;
@@ -3863,9 +3869,13 @@ KnownBits SelectionDAG::computeKnownBits(SDValue Op, const APInt &DemandedElts,
     Known = KnownBits::shl(Known, Known2, NUW, NSW, ShAmtNonZero);
 
     // Minimum shift low bits are known zero.
-    if (std::optional<unsigned> ShMinAmt =
-            getValidMinimumShiftAmount(Op, DemandedElts, Depth + 1))
-      Known.Zero.setLowBits(*ShMinAmt);
+    if (isa<BuildVectorSDNode>(Op.getOperand(1))) {
+      if (std::optional<unsigned> ShMinAmt =
+              getValidMinimumShiftAmount(Op, DemandedElts, Depth + 1))
+        Known.Zero.setLowBits(*ShMinAmt);
+    } else if (Known2.getMaxValue().ult(BitWidth)) {
+      Known.Zero.setLowBits(Known2.getMinValue().getZExtValue());
+    }
     break;
   }
   case ISD::SRL:
@@ -3875,9 +3885,13 @@ KnownBits SelectionDAG::computeKnownBits(SDValue Op, const APInt &DemandedElts,
                             Op->getFlags().hasExact());
 
     // Minimum shift high bits are known zero.
-    if (std::optional<unsigned> ShMinAmt =
-            getValidMinimumShiftAmount(Op, DemandedElts, Depth + 1))
-      Known.Zero.setHighBits(*ShMinAmt);
+    if (isa<BuildVectorSDNode>(Op.getOperand(1))) {
+      if (std::optional<unsigned> ShMinAmt =
+              getValidMinimumShiftAmount(Op, DemandedElts, Depth + 1))
+        Known.Zero.setHighBits(*ShMinAmt);
+    } else if (Known2.getMaxValue().ult(BitWidth)) {
+      Known.Zero.setHighBits(Known2.getMinValue().getZExtValue());
+    }
     break;
   case ISD::SRA:
     Known = computeKnownBits(Op.getOperand(0), DemandedElts, Depth + 1);
@@ -4237,6 +4251,9 @@ KnownBits SelectionDAG::computeKnownBits(SDValue Op, const APInt &DemandedElts,
   case ISD::ADD: {
     SDNodeFlags Flags = Op.getNode()->getFlags();
     Known = computeKnownBits(Op.getOperand(0), DemandedElts, Depth + 1);
+    if (Known.isUnknown() && !Flags.hasNoSignedWrap() &&
+        !Flags.hasNoUnsignedWrap() && Op.getOperand(0) != Op.getOperand(1))
+      break;
     Known2 = computeKnownBits(Op.getOperand(1), DemandedElts, Depth + 1);
     bool SelfAdd = Op.getOperand(0) == Op.getOperand(1) &&
                    isGuaranteedNotToBeUndefOrPoison(
@@ -4249,6 +4266,9 @@ KnownBits SelectionDAG::computeKnownBits(SDValue Op, const APInt &DemandedElts,
   case ISD::SUB: {
     SDNodeFlags Flags = Op.getNode()->getFlags();
     Known = computeKnownBits(Op.getOperand(0), DemandedElts, Depth + 1);
+    if (Known.isUnknown() && !Flags.hasNoSignedWrap() &&
+        !Flags.hasNoUnsignedWrap())
+      break;
     Known2 = computeKnownBits(Op.getOperand(1), DemandedElts, Depth + 1);
     Known = KnownBits::sub(Known, Known2, Flags.hasNoSignedWrap(),
                            Flags.hasNoUnsignedWrap());
