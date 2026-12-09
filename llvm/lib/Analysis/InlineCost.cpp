@@ -277,24 +277,24 @@ protected:
   /// is CFG altering simplifications -- when we prove a basic block dead, that
   /// can cause dramatic shifts in the cost of inlining a function.
   /// Note: The simplified Value may be owned by the caller function.
-  DenseMap<Value *, Value *> SimplifiedValues;
+  SmallDenseMap<Value *, Value *, 8> SimplifiedValues;
 
   /// Keep track of the values which map back (through function arguments) to
   /// allocas on the caller stack which could be simplified through SROA.
-  DenseMap<Value *, AllocaInst *> SROAArgValues;
+  SmallDenseMap<Value *, AllocaInst *, 8> SROAArgValues;
 
   /// Keep track of Allocas for which we believe we may get SROA optimization.
-  DenseSet<AllocaInst *> EnabledSROAAllocas;
+  SmallDenseSet<AllocaInst *, 8> EnabledSROAAllocas;
 
   /// Keep track of values which map to a pointer base and constant offset.
-  DenseMap<Value *, std::pair<Value *, APInt>> ConstantOffsetPtrs;
+  SmallDenseMap<Value *, std::pair<Value *, APInt>, 8> ConstantOffsetPtrs;
 
   /// Keep track of dead blocks due to the constant arguments.
   SmallPtrSet<BasicBlock *, 16> DeadBlocks;
 
   /// The mapping of the blocks to their known unique successors due to the
   /// constant arguments.
-  DenseMap<BasicBlock *, BasicBlock *> KnownSuccessors;
+  SmallDenseMap<BasicBlock *, BasicBlock *, 8> KnownSuccessors;
 
   /// Model the elimination of repeated loads that is expected to happen
   /// whenever we simplify away the stores that would otherwise cause them to be
