@@ -3712,10 +3712,9 @@ void SelectionDAGISel::SelectCodeCommon(SDNode *NodeToMatch,
 
       // If target can modify DAG during matching, keep the matching state
       // consistent.
-      std::unique_ptr<MatchStateUpdater> MSU;
+      std::optional<MatchStateUpdater> MSU;
       if (ComplexPatternFuncMutatesDAG())
-        MSU.reset(new MatchStateUpdater(*CurDAG, &NodeToMatch, RecordedNodes,
-                                        MatchScopes));
+        MSU.emplace(*CurDAG, &NodeToMatch, RecordedNodes, MatchScopes);
 
       if (!CheckComplexPattern(NodeToMatch, RecordedNodes[RecNo].second,
                                RecordedNodes[RecNo].first, CPNum,
@@ -4418,14 +4417,18 @@ void SelectionDAGISel::SelectCodeCommon(SDNode *NodeToMatch,
       } else {
         assert(NodeToMatch->getOpcode() != ISD::DELETED_NODE &&
                "NodeToMatch was removed partway through selection");
-        SelectionDAG::DAGNodeDeletedListener NDL(*CurDAG, [&](SDNode *N,
-                                                              SDNode *E) {
-          CurDAG->salvageDebugInfo(*N);
-          auto &Chain = ChainNodesMatched;
-          assert((!E || !is_contained(Chain, N)) &&
-                 "Chain node replaced during MorphNode");
-          llvm::erase(Chain, N);
-        });
+        struct MorphDeletedListener final : SelectionDAG::DAGUpdateListener {
+          SmallVectorImpl<SDNode *> &Chain;
+          MorphDeletedListener(SelectionDAG &D, SmallVectorImpl<SDNode *> &C)
+              : DAGUpdateListener(D), Chain(C) {}
+          void NodeDeleted(SDNode *N, SDNode *E) override {
+            DAG.salvageDebugInfo(*N);
+            assert((!E || !is_contained(Chain, N)) &&
+                   "Chain node replaced during MorphNode");
+            llvm::erase(Chain, N);
+          }
+        };
+        MorphDeletedListener NDL(*CurDAG, ChainNodesMatched);
         Res = cast<MachineSDNode>(MorphNode(NodeToMatch, TargetOpc, VTList,
                                             Ops, EmitNodeInfo));
       }
