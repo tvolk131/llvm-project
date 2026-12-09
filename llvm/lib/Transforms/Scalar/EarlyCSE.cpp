@@ -509,7 +509,7 @@ public:
   AssumptionCache &AC;
   const SimplifyQuery SQ;
   MemorySSA *MSSA;
-  std::unique_ptr<MemorySSAUpdater> MSSAUpdater;
+  std::optional<MemorySSAUpdater> MSSAUpdater;
 
   using AllocatorTy =
       RecyclingAllocator<BumpPtrAllocator,
@@ -578,8 +578,13 @@ public:
   /// values.
   ///
   /// It uses the same generation count as loads.
+  using CallMapValTy = std::pair<Instruction *, unsigned>;
+  using CallMapAllocatorTy =
+      RecyclingAllocator<BumpPtrAllocator,
+                         ScopedHashTableVal<CallValue, CallMapValTy>>;
   using CallHTType =
-      ScopedHashTable<CallValue, std::pair<Instruction *, unsigned>>;
+      ScopedHashTable<CallValue, CallMapValTy, DenseMapInfo<CallValue>,
+                      CallMapAllocatorTy>;
   CallHTType AvailableCalls;
 
   using GEPMapAllocatorTy =
@@ -597,7 +602,10 @@ public:
            const TargetLibraryInfo &TLI, const TargetTransformInfo &TTI,
            DominatorTree &DT, AssumptionCache &AC, MemorySSA *MSSA)
       : Opts(Opts), TLI(TLI), TTI(TTI), DT(DT), AC(AC), SQ(DL, &TLI, &DT, &AC),
-        MSSA(MSSA), MSSAUpdater(std::make_unique<MemorySSAUpdater>(MSSA)) {}
+        MSSA(MSSA) {
+    if (MSSA)
+      MSSAUpdater.emplace(MSSA);
+  }
 
   bool run();
 
@@ -1302,97 +1310,75 @@ bool EarlyCSE::processNode(DomTreeNode *Node) {
       continue;
     }
 
-    // Skip assume intrinsics, they don't really have side effects (although
-    // they're marked as such to ensure preservation of control dependencies),
-    // and this pass will not bother with its removal. However, we should mark
-    // its condition as true for all dominated blocks.
-    if (auto *Assume = dyn_cast<AssumeInst>(&Inst)) {
-      auto *CondI = dyn_cast<Instruction>(Assume->getArgOperand(0));
-      if (CondI && SimpleValue::canHandle(CondI)) {
-        LLVM_DEBUG(dbgs() << "EarlyCSE considering assumption: " << Inst
-                          << '\n');
-        AvailableValues.insert(CondI, ConstantInt::getTrue(BB->getContext()));
-      } else
-        LLVM_DEBUG(dbgs() << "EarlyCSE skipping assumption: " << Inst << '\n');
-      continue;
-    }
-
-    // Likewise, noalias intrinsics don't actually write.
-    if (match(&Inst,
-              m_Intrinsic<Intrinsic::experimental_noalias_scope_decl>())) {
-      LLVM_DEBUG(dbgs() << "EarlyCSE skipping noalias intrinsic: " << Inst
-                        << '\n');
-      continue;
-    }
-
-    // Skip sideeffect intrinsics, for the same reason as assume intrinsics.
-    if (match(&Inst, m_Intrinsic<Intrinsic::sideeffect>())) {
-      LLVM_DEBUG(dbgs() << "EarlyCSE skipping sideeffect: " << Inst << '\n');
-      continue;
-    }
-
-    // Skip pseudoprobe intrinsics, for the same reason as assume intrinsics.
-    if (match(&Inst, m_Intrinsic<Intrinsic::pseudoprobe>())) {
-      LLVM_DEBUG(dbgs() << "EarlyCSE skipping pseudoprobe: " << Inst << '\n');
-      continue;
-    }
-
-    // We can skip all invariant.start intrinsics since they only read memory,
-    // and we can forward values across it. For invariant starts without
-    // invariant ends, we can use the fact that the invariantness never ends to
-    // start a scope in the current generaton which is true for all future
-    // generations.  Also, we dont need to consume the last store since the
-    // semantics of invariant.start allow us to perform   DSE of the last
-    // store, if there was a store following invariant.start. Consider:
-    //
-    // store 30, i8* p
-    // invariant.start(p)
-    // store 40, i8* p
-    // We can DSE the store to 30, since the store 40 to invariant location p
-    // causes undefined behaviour.
-    if (match(&Inst, m_Intrinsic<Intrinsic::invariant_start>())) {
-      // If there are any uses, the scope might end.
-      if (!Inst.use_empty())
-        continue;
-      MemoryLocation MemLoc =
-          MemoryLocation::getForArgument(&cast<CallInst>(Inst), 1, TLI);
-      // Don't start a scope if we already have a better one pushed
-      if (!AvailableInvariants.count(MemLoc))
-        AvailableInvariants.insert(MemLoc, CurrentGeneration);
-      continue;
-    }
-
-    if (isGuard(&Inst)) {
-      if (auto *CondI =
-              dyn_cast<Instruction>(cast<CallInst>(Inst).getArgOperand(0))) {
-        if (SimpleValue::canHandle(CondI)) {
-          // Do we already know the actual value of this condition?
-          if (auto *KnownCond = AvailableValues.lookup(CondI)) {
-            // Is the condition known to be true?
-            if (isa<ConstantInt>(KnownCond) &&
-                cast<ConstantInt>(KnownCond)->isOne()) {
-              LLVM_DEBUG(dbgs()
-                         << "EarlyCSE removing guard: " << Inst << '\n');
-              salvageKnowledge(&Inst, &AC);
-              removeMSSA(Inst);
-              Inst.eraseFromParent();
-              Changed = true;
-              continue;
-            } else
-              // Use the known value if it wasn't true.
-              cast<CallInst>(Inst).setArgOperand(0, KnownCond);
-          }
-          // The condition we're on guarding here is true for all dominated
-          // locations.
+    // Handle special intrinsics in a single switch instead of checking each
+    // intrinsic kind separately on every instruction.
+    if (auto *II = dyn_cast<IntrinsicInst>(&Inst)) {
+      switch (II->getIntrinsicID()) {
+      case Intrinsic::assume: {
+        auto *CondI = dyn_cast<Instruction>(II->getArgOperand(0));
+        if (CondI && SimpleValue::canHandle(CondI)) {
+          LLVM_DEBUG(dbgs()
+                     << "EarlyCSE considering assumption: " << Inst << '\n');
           AvailableValues.insert(CondI, ConstantInt::getTrue(BB->getContext()));
-        }
+        } else
+          LLVM_DEBUG(dbgs()
+                     << "EarlyCSE skipping assumption: " << Inst << '\n');
+        continue;
       }
-
-      // Guard intrinsics read all memory, but don't write any memory.
-      // Accordingly, don't update the generation but consume the last store (to
-      // avoid an incorrect DSE).
-      LastStore = nullptr;
-      continue;
+      case Intrinsic::experimental_noalias_scope_decl:
+        LLVM_DEBUG(dbgs()
+                   << "EarlyCSE skipping noalias intrinsic: " << Inst << '\n');
+        continue;
+      case Intrinsic::sideeffect:
+        LLVM_DEBUG(dbgs() << "EarlyCSE skipping sideeffect: " << Inst << '\n');
+        continue;
+      case Intrinsic::pseudoprobe:
+        LLVM_DEBUG(dbgs() << "EarlyCSE skipping pseudoprobe: " << Inst << '\n');
+        continue;
+      case Intrinsic::invariant_start: {
+        // If there are any uses, the scope might end.
+        if (!Inst.use_empty())
+          continue;
+        MemoryLocation MemLoc = MemoryLocation::getForArgument(II, 1, TLI);
+        // Don't start a scope if we already have a better one pushed
+        if (!AvailableInvariants.count(MemLoc))
+          AvailableInvariants.insert(MemLoc, CurrentGeneration);
+        continue;
+      }
+      case Intrinsic::experimental_guard: {
+        if (auto *CondI = dyn_cast<Instruction>(II->getArgOperand(0))) {
+          if (SimpleValue::canHandle(CondI)) {
+            // Do we already know the actual value of this condition?
+            if (auto *KnownCond = AvailableValues.lookup(CondI)) {
+              // Is the condition known to be true?
+              if (isa<ConstantInt>(KnownCond) &&
+                  cast<ConstantInt>(KnownCond)->isOne()) {
+                LLVM_DEBUG(dbgs()
+                           << "EarlyCSE removing guard: " << Inst << '\n');
+                salvageKnowledge(&Inst, &AC);
+                removeMSSA(Inst);
+                Inst.eraseFromParent();
+                Changed = true;
+                continue;
+              } else
+                // Use the known value if it wasn't true.
+                II->setArgOperand(0, KnownCond);
+            }
+            // The condition we're guarding here is true for all dominated
+            // locations.
+            AvailableValues.insert(CondI,
+                                   ConstantInt::getTrue(BB->getContext()));
+          }
+        }
+        // Guard intrinsics read all memory, but don't write any memory.
+        // Accordingly, don't update the generation but consume the last store
+        // (to avoid an incorrect DSE).
+        LastStore = nullptr;
+        continue;
+      }
+      default:
+        break;
+      }
     }
 
     // If the instruction can be simplified (e.g. X+0 = X) then replace it with
@@ -1691,15 +1677,15 @@ bool EarlyCSE::run() {
   // specific access patterns. For more information see the mailing list
   // discussion on this:
   // http://lists.llvm.org/pipermail/llvm-commits/Week-of-Mon-20120116/135228.html
-  std::deque<StackNode *> nodesToProcess;
+  std::deque<StackNode> nodesToProcess;
 
   bool Changed = false;
 
   // Process the root node.
-  nodesToProcess.push_back(new StackNode(
+  nodesToProcess.emplace_back(
       AvailableValues, AvailableLoads, AvailableInvariants, AvailableCalls,
       AvailableGEPs, CurrentGeneration, DT.getRootNode(),
-      DT.getRootNode()->begin(), DT.getRootNode()->end()));
+      DT.getRootNode()->begin(), DT.getRootNode()->end());
 
   assert(!CurrentGeneration && "Create a new EarlyCSE instance to rerun it.");
 
@@ -1707,28 +1693,27 @@ bool EarlyCSE::run() {
   while (!nodesToProcess.empty()) {
     // Grab the first item off the stack. Set the current generation, remove
     // the node from the stack, and process it.
-    StackNode *NodeToProcess = nodesToProcess.back();
+    StackNode &NodeToProcess = nodesToProcess.back();
 
     // Initialize class members.
-    CurrentGeneration = NodeToProcess->currentGeneration();
+    CurrentGeneration = NodeToProcess.currentGeneration();
 
     // Check if the node needs to be processed.
-    if (!NodeToProcess->isProcessed()) {
+    if (!NodeToProcess.isProcessed()) {
       // Process the node.
-      Changed |= processNode(NodeToProcess->node());
-      NodeToProcess->childGeneration(CurrentGeneration);
-      NodeToProcess->process();
-    } else if (NodeToProcess->childIter() != NodeToProcess->end()) {
+      Changed |= processNode(NodeToProcess.node());
+      NodeToProcess.childGeneration(CurrentGeneration);
+      NodeToProcess.process();
+    } else if (NodeToProcess.childIter() != NodeToProcess.end()) {
       // Push the next child onto the stack.
-      DomTreeNode *child = NodeToProcess->nextChild();
-      nodesToProcess.push_back(new StackNode(
+      DomTreeNode *child = NodeToProcess.nextChild();
+      nodesToProcess.emplace_back(
           AvailableValues, AvailableLoads, AvailableInvariants, AvailableCalls,
-          AvailableGEPs, NodeToProcess->childGeneration(), child,
-          child->begin(), child->end()));
+          AvailableGEPs, NodeToProcess.childGeneration(), child,
+          child->begin(), child->end());
     } else {
       // It has been processed, and there are no more children to process,
-      // so delete it and pop it off the stack.
-      delete NodeToProcess;
+      // so pop it off the stack.
       nodesToProcess.pop_back();
     }
   } // while (!nodes...)
