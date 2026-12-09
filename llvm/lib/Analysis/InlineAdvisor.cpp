@@ -81,8 +81,9 @@ private:
 void DefaultInlineAdvice::recordUnsuccessfulInliningImpl(
     const InlineResult &Result) {
   using namespace ore;
-  llvm::setInlineRemark(*OriginalCB, std::string(Result.getFailureReason()) +
-                                         "; " + inlineCostStr(*OIC));
+  if (getAnalysisOptions(OriginalCB->getContext()).inline_remark_attribute)
+    llvm::setInlineRemark(*OriginalCB, std::string(Result.getFailureReason()) +
+                                           "; " + inlineCostStr(*OIC));
   ORE.emit([&]() {
     return OptimizationRemarkMissed(Advisor->getAnnotatedInlinePassName(),
                                     "NotInlined", DLoc, Block)
@@ -408,7 +409,8 @@ llvm::shouldInline(CallBase &CB, TargetTransformInfo &CallerTTI,
                << IC;
       });
     }
-    setInlineRemark(CB, inlineCostStr(IC));
+    if (getAnalysisOptions(CB.getContext()).inline_remark_attribute)
+      setInlineRemark(CB, inlineCostStr(IC));
     return std::nullopt;
   }
 
