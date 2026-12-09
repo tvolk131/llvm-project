@@ -760,81 +760,83 @@ void Verifier::visitGlobalVariable(const GlobalVariable &GV) {
     }
   }
 
-  if (GV.hasName() && (GV.getName() == "llvm.global_ctors" ||
-                       GV.getName() == "llvm.global_dtors")) {
-    Check(!GV.hasInitializer() || GV.hasAppendingLinkage(),
-          "invalid linkage for intrinsic global variable", &GV);
-    Check(GV.materialized_use_empty(),
-          "invalid uses of intrinsic global variable", &GV);
+  if (GV.hasName()) {
+    StringRef Name = GV.getName();
+    if (Name == "llvm.global_ctors" || Name == "llvm.global_dtors") {
+      Check(!GV.hasInitializer() || GV.hasAppendingLinkage(),
+            "invalid linkage for intrinsic global variable", &GV);
+      Check(GV.materialized_use_empty(),
+            "invalid uses of intrinsic global variable", &GV);
 
-    // Don't worry about emitting an error for it not being an array,
-    // visitGlobalValue will complain on appending non-array.
-    if (const auto *ATy = dyn_cast<ArrayType>(GVType)) {
-      const auto *STy = dyn_cast<StructType>(ATy->getElementType());
-      PointerType *FuncPtrTy =
-          PointerType::get(Context, DL.getProgramAddressSpace());
-      Check(STy && (STy->getNumElements() == 2 || STy->getNumElements() == 3) &&
-                STy->getTypeAtIndex(0u)->isIntegerTy(32) &&
-                STy->getTypeAtIndex(1) == FuncPtrTy,
-            "wrong type for intrinsic global variable", &GV);
-      Check(STy->getNumElements() == 3,
-            "the third field of the element type is mandatory, "
-            "specify ptr null to migrate from the obsoleted 2-field form");
-      Type *ETy = STy->getTypeAtIndex(2);
-      Check(ETy->isPointerTy(), "wrong type for intrinsic global variable",
-            &GV);
-    }
-
-    auto *Init = GV.hasInitializer()
-                     ? dyn_cast<ConstantArray>(GV.getInitializer())
-                     : nullptr;
-    if (Init) {
-      for (const Use &U : Init->operands()) {
-        auto *Structor = dyn_cast<ConstantStruct>(U);
-        if (!Structor || Structor->getNumOperands() != 3)
-          continue;
-        Check(!isa<ConstantPtrAuth>(Structor->getOperand(1)),
-              "signing of ctors/dtors should be requested via module flags");
+      // Don't worry about emitting an error for it not being an array,
+      // visitGlobalValue will complain on appending non-array.
+      if (const auto *ATy = dyn_cast<ArrayType>(GVType)) {
+        const auto *STy = dyn_cast<StructType>(ATy->getElementType());
+        PointerType *FuncPtrTy =
+            PointerType::get(Context, DL.getProgramAddressSpace());
+        Check(STy && (STy->getNumElements() == 2 ||
+                      STy->getNumElements() == 3) &&
+                  STy->getTypeAtIndex(0u)->isIntegerTy(32) &&
+                  STy->getTypeAtIndex(1) == FuncPtrTy,
+              "wrong type for intrinsic global variable", &GV);
+        Check(STy->getNumElements() == 3,
+              "the third field of the element type is mandatory, "
+              "specify ptr null to migrate from the obsoleted 2-field form");
+        Type *ETy = STy->getTypeAtIndex(2);
+        Check(ETy->isPointerTy(), "wrong type for intrinsic global variable",
+              &GV);
       }
-    }
-  }
 
-  if (GV.hasName() && (GV.getName() == "llvm.used" ||
-                       GV.getName() == "llvm.compiler.used")) {
-    Check(!GV.hasInitializer() || GV.hasAppendingLinkage(),
-          "invalid linkage for intrinsic global variable", &GV);
-    Check(GV.materialized_use_empty(),
-          "invalid uses of intrinsic global variable", &GV);
+      auto *Init = GV.hasInitializer()
+                       ? dyn_cast<ConstantArray>(GV.getInitializer())
+                       : nullptr;
+      if (Init) {
+        for (const Use &U : Init->operands()) {
+          auto *Structor = dyn_cast<ConstantStruct>(U);
+          if (!Structor || Structor->getNumOperands() != 3)
+            continue;
+          Check(!isa<ConstantPtrAuth>(Structor->getOperand(1)),
+                "signing of ctors/dtors should be requested via module flags");
+        }
+      }
+    } else if (Name == "llvm.used" || Name == "llvm.compiler.used") {
+      Check(!GV.hasInitializer() || GV.hasAppendingLinkage(),
+            "invalid linkage for intrinsic global variable", &GV);
+      Check(GV.materialized_use_empty(),
+            "invalid uses of intrinsic global variable", &GV);
 
-    if (const auto *ATy = dyn_cast<ArrayType>(GVType)) {
-      const auto *PTy = dyn_cast<PointerType>(ATy->getElementType());
-      Check(PTy, "wrong type for intrinsic global variable", &GV);
-      if (GV.hasInitializer()) {
-        const Constant *Init = GV.getInitializer();
-        const auto *InitArray = dyn_cast<ConstantArray>(Init);
-        Check(InitArray, "wrong initializer for intrinsic global variable",
-              Init);
-        for (Value *Op : InitArray->operands()) {
-          Value *V = Op->stripPointerCasts();
-          Check(isa<GlobalVariable>(V) || isa<Function>(V) ||
-                    isa<GlobalAlias>(V),
-                Twine("invalid ") + GV.getName() + " member", V);
-          Check(V->hasName(),
-                Twine("members of ") + GV.getName() + " must be named", V);
+      if (const auto *ATy = dyn_cast<ArrayType>(GVType)) {
+        const auto *PTy = dyn_cast<PointerType>(ATy->getElementType());
+        Check(PTy, "wrong type for intrinsic global variable", &GV);
+        if (GV.hasInitializer()) {
+          const Constant *Init = GV.getInitializer();
+          const auto *InitArray = dyn_cast<ConstantArray>(Init);
+          Check(InitArray, "wrong initializer for intrinsic global variable",
+                Init);
+          for (Value *Op : InitArray->operands()) {
+            Value *V = Op->stripPointerCasts();
+            Check(isa<GlobalVariable>(V) || isa<Function>(V) ||
+                      isa<GlobalAlias>(V),
+                  Twine("invalid ") + Name + " member", V);
+            Check(V->hasName(), Twine("members of ") + Name + " must be named",
+                  V);
+          }
         }
       }
     }
   }
 
   // Visit any debug info attachments.
-  SmallVector<MDNode *, 1> MDs;
-  GV.getMetadata(LLVMContext::MD_dbg, MDs);
-  for (MDNode *MD : MDs) {
-    if (auto *GVE = dyn_cast<DIGlobalVariableExpression>(MD))
-      visitDIGlobalVariableExpression(*GVE);
-    else
-      CheckDI(false, "!dbg attachment of global variable must be a "
-                     "DIGlobalVariableExpression");
+  if (GV.hasMetadata()) {
+    SmallVector<MDNode *, 1> MDs;
+    GV.getMetadata(LLVMContext::MD_dbg, MDs);
+    for (MDNode *MD : MDs) {
+      if (auto *GVE = dyn_cast<DIGlobalVariableExpression>(MD))
+        visitDIGlobalVariableExpression(*GVE);
+      else
+        CheckDI(false, "!dbg attachment of global variable must be a "
+                       "DIGlobalVariableExpression");
+    }
   }
 
   // Scalable vectors cannot be global variables, since we don't know
@@ -6201,56 +6203,58 @@ void Verifier::visitInstruction(Instruction &I) {
   BasicBlock *BB = I.getParent();
   Check(BB, "Instruction not embedded in basic block!", &I);
 
-  if (!isa<PHINode>(I)) {   // Check that non-phi nodes are not self referential
-    for (User *U : I.users()) {
-      Check(U != (User *)&I || !DT.isReachableFromEntry(BB),
-            "Only PHI nodes may reference their own value!", &I);
-    }
-  }
-
   // Check that void typed values don't have names
-  Check(!I.getType()->isVoidTy() || !I.hasName(),
+  Type *InstTy = I.getType();
+  Check(!InstTy->isVoidTy() || !I.hasName(),
         "Instruction has a name, but provides a void value!", &I);
 
   // Check that the return value of the instruction is either void or a legal
   // value type.
-  Check(I.getType()->isVoidTy() || I.getType()->isFirstClassType(),
+  Check(InstTy->isVoidTy() || InstTy->isFirstClassType(),
         "Instruction returns a non-scalar type!", &I);
 
   // Check that the instruction doesn't produce metadata. Calls are already
   // checked against the callee type.
-  Check(!I.getType()->isMetadataTy() || isa<CallInst>(I) || isa<InvokeInst>(I),
+  Check(!InstTy->isMetadataTy() || isa<CallInst>(I) || isa<InvokeInst>(I),
         "Invalid use of metadata!", &I);
 
-  // Check that all uses of the instruction, if they are instructions
-  // themselves, actually have parent basic blocks.  If the use is not an
-  // instruction, it is an error!
-  for (Use &U : I.uses()) {
-    if (auto *Used = dyn_cast<Instruction>(U.getUser()))
-      Check(Used->getParent() != nullptr,
-            "Instruction referencing"
-            " instruction not embedded in a basic block!",
-            &I, Used);
-    else {
-      CheckFailed("Use of instruction is not an instruction!", U);
-      return;
+  // Check in a single pass over uses that non-PHI nodes are not
+  // self-referential and that all uses are instructions embedded in a block.
+  if (!I.use_empty()) {
+    bool IsNonPHI = !isa<PHINode>(I);
+    for (Use &U : I.uses()) {
+      User *Usr = U.getUser();
+      if (IsNonPHI && Usr == (User *)&I)
+        Check(!DT.isReachableFromEntry(BB),
+              "Only PHI nodes may reference their own value!", &I);
+      if (auto *Used = dyn_cast<Instruction>(Usr))
+        Check(Used->getParent() != nullptr,
+              "Instruction referencing"
+              " instruction not embedded in a basic block!",
+              &I, Used);
+      else {
+        CheckFailed("Use of instruction is not an instruction!", U);
+        return;
+      }
     }
   }
 
   // Get a pointer to the call base of the instruction if it is some form of
   // call.
   const auto *CBI = dyn_cast<CallBase>(&I);
+  Function *CurFn = BB->getParent();
 
   for (unsigned i = 0, e = I.getNumOperands(); i != e; ++i) {
-    Check(I.getOperand(i) != nullptr, "Instruction has null operand!", &I);
+    Value *Op = I.getOperand(i);
+    Check(Op != nullptr, "Instruction has null operand!", &I);
 
     // Check to make sure that only first-class-values are operands to
     // instructions.
-    if (!I.getOperand(i)->getType()->isFirstClassType()) {
+    if (!Op->getType()->isFirstClassType()) {
       Check(false, "Instruction operands must be first-class values!", &I);
     }
 
-    if (auto *F = dyn_cast<Function>(I.getOperand(i))) {
+    if (auto *F = dyn_cast<Function>(Op)) {
       // This code checks whether the function is used as the operand of a
       // clang_arc_attachedcall operand bundle.
       auto IsAttachedCallOperand = [](Function *F, const CallBase *CBI,
@@ -6293,20 +6297,20 @@ void Verifier::visitInstruction(Instruction &I) {
             &I);
       Check(F->getParent() == &M, "Referencing function in another module!", &I,
             &M, F, F->getParent());
-    } else if (auto *OpBB = dyn_cast<BasicBlock>(I.getOperand(i))) {
-      Check(OpBB->getParent() == BB->getParent(),
+    } else if (auto *OpBB = dyn_cast<BasicBlock>(Op)) {
+      Check(OpBB->getParent() == CurFn,
             "Referring to a basic block in another function!", &I);
-    } else if (auto *OpArg = dyn_cast<Argument>(I.getOperand(i))) {
-      Check(OpArg->getParent() == BB->getParent(),
+    } else if (auto *OpArg = dyn_cast<Argument>(Op)) {
+      Check(OpArg->getParent() == CurFn,
             "Referring to an argument in another function!", &I);
-    } else if (auto *GV = dyn_cast<GlobalValue>(I.getOperand(i))) {
+    } else if (auto *GV = dyn_cast<GlobalValue>(Op)) {
       Check(GV->getParent() == &M, "Referencing global in another module!", &I,
             &M, GV, GV->getParent());
-    } else if (auto *OpInst = dyn_cast<Instruction>(I.getOperand(i))) {
-      Check(OpInst->getFunction() == BB->getParent(),
+    } else if (auto *OpInst = dyn_cast<Instruction>(Op)) {
+      Check(OpInst->getFunction() == CurFn,
             "Referring to an instruction in another function!", &I);
       verifyDominatesUse(I, i);
-    } else if (isa<InlineAsm>(I.getOperand(i))) {
+    } else if (isa<InlineAsm>(Op)) {
       Check(CBI && &CBI->getCalledOperandUse() == &I.getOperandUse(i),
             "Cannot take the address of an inline asm!", &I);
     } else if (auto *C = dyn_cast<Constant>(I.getOperand(i))) {
