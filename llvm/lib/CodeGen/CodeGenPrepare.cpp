@@ -9048,6 +9048,15 @@ bool CodeGenPrepare::optimizeInst(Instruction *I, ModifyDT &ModifiedDT) {
 /// Given an OR instruction, check to see if this is a bitreverse
 /// idiom. If so, insert the new intrinsic and return true.
 bool CodeGenPrepare::makeBitReverse(Instruction &I) {
+  if (I.getOpcode() != Instruction::Or) {
+    auto *II = dyn_cast<IntrinsicInst>(&I);
+    if (!II)
+      return false;
+    Intrinsic::ID IID = II->getIntrinsicID();
+    if (IID != Intrinsic::fshl && IID != Intrinsic::fshr &&
+        IID != Intrinsic::bswap)
+      return false;
+  }
   if (!I.getType()->isIntegerTy() ||
       !TLI->isOperationLegalOrCustom(ISD::BITREVERSE,
                                      TLI->getValueType(*DL, I.getType(), true)))
@@ -9218,6 +9227,8 @@ bool CodeGenPrepare::placeDbgValues(Function &F) {
 // probes can be chained dependencies of other regular DAG nodes and block DAG
 // combine optimizations.
 bool CodeGenPrepare::placePseudoProbes(Function &F) {
+  if (!Intrinsic::getDeclarationIfExists(F.getParent(), Intrinsic::pseudoprobe))
+    return false;
   bool MadeChange = false;
   for (auto &Block : F) {
     // Move the rest probes to the beginning of the block.
