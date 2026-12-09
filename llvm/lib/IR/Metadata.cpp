@@ -1797,6 +1797,14 @@ void Instruction::dropUnknownNonDebugMetadata(ArrayRef<unsigned> KnownIDs) {
   if (!hasMetadataOtherThanDebugLoc())
     return; // Nothing to remove!
 
+  if (KnownIDs.size() <= 8) {
+    Value::eraseMetadataIf([KnownIDs](unsigned MDKind, MDNode *Node) {
+      return MDKind != LLVMContext::MD_DIAssignID &&
+             !llvm::is_contained(KnownIDs, MDKind);
+    });
+    return;
+  }
+
   SmallSet<unsigned, 32> KnownSet(llvm::from_range, KnownIDs);
 
   // A DIAssignID attachment is debug metadata, don't drop it.
