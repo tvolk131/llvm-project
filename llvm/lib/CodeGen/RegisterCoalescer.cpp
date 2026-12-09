@@ -3886,22 +3886,20 @@ void RegisterCoalescer::buildVRegToDbgValueMap(MachineFunction &MF) {
   // Once a non-debug instruction is found, record the slot index of the
   // collected DBG_VALUEs.
   for (auto &MBB : MF) {
-    SlotIndex CurrentSlot = Slots.getMBBStartIdx(&MBB);
-
     for (auto &MI : MBB) {
       if (MI.isDebugValue()) {
         if (any_of(MI.debug_operands(), [](const MachineOperand &MO) {
               return MO.isReg() && MO.getReg().isVirtual();
             }))
           ToInsert.push_back(&MI);
-      } else if (!MI.isDebugOrPseudoInstr()) {
-        CurrentSlot = Slots.getInstructionIndex(MI);
-        CloseNewDVRange(CurrentSlot);
+      } else if (!ToInsert.empty() && !MI.isDebugOrPseudoInstr()) {
+        CloseNewDVRange(Slots.getInstructionIndex(MI));
       }
     }
 
     // Close range of DBG_VALUEs at the end of blocks.
-    CloseNewDVRange(Slots.getMBBEndIdx(&MBB));
+    if (!ToInsert.empty())
+      CloseNewDVRange(Slots.getMBBEndIdx(&MBB));
   }
 
   // Sort all DBG_VALUEs we've seen by slot number.
@@ -3914,6 +3912,8 @@ void RegisterCoalescer::checkMergingChangesDbgValues(CoalescerPair &CP,
                                                      JoinVals &LHSVals,
                                                      LiveRange &RHS,
                                                      JoinVals &RHSVals) {
+  if (DbgVRegToValues.empty())
+    return;
   auto ScanForDstReg = [&](Register Reg) {
     checkMergingChangesDbgValuesImpl(Reg, RHS, LHS, LHSVals);
   };
