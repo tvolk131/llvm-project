@@ -243,7 +243,8 @@ private:
   /// Find all LEA instructions in the basic block. Also, assign position
   /// numbers to all instructions in the basic block to speed up calculation of
   /// distance between them.
-  void findLEAs(const MachineBasicBlock &MBB, MemOpMap &LEAs);
+  void findLEAs(const MachineBasicBlock &MBB, MemOpMap &LEAs,
+                bool NeedInstrPos);
 
   /// Removes redundant address calculations.
   bool removeRedundantAddrCalc(MemOpMap &LEAs);
@@ -450,20 +451,47 @@ bool X86OptimizeLEAsImpl::isReplaceable(const MachineInstr &First,
   return true;
 }
 
-void X86OptimizeLEAsImpl::findLEAs(const MachineBasicBlock &MBB,
-                                   MemOpMap &LEAs) {
-  unsigned Pos = 0;
-  for (auto &MI : MBB) {
-    // Assign the position number to the instruction. Note that we are going to
-    // move some instructions during the optimization however there will never
-    // be a need to move two instructions before any selected instruction. So to
-    // avoid multiple positions' updates during moves we just increase position
-    // counter by two leaving a free space for instructions which will be moved.
-    InstrPos[&MI] = Pos += 2;
+void X86OptimizeLEAsImpl::findLEAs(const MachineBasicBlock &MBB, MemOpMap &LEAs,
+                                   bool NeedInstrPos) {
+  if (NeedInstrPos) {
+    unsigned Pos = 0;
+    for (auto &MI : MBB) {
+      // Assign the position number to the instruction. Note that we are going
+      // to move some instructions during the optimization however there will
+      // never be a need to move two instructions before any selected
+      // instruction. So to avoid multiple positions' updates during moves we
+      // just increase position counter by two leaving a free space for
+      // instructions which will be moved.
+      InstrPos[&MI] = Pos += 2;
 
-    if (isLEA(MI))
-      LEAs[getMemOpKey(MI, 1)].push_back(const_cast<MachineInstr *>(&MI));
+      if (isLEA(MI))
+        LEAs[getMemOpKey(MI, 1)].push_back(const_cast<MachineInstr *>(&MI));
+    }
+    return;
   }
+
+  // When not optimizing for size, only removeRedundantLEAs runs, which needs
+  // at least two LEAs in the block and does not use InstrPos in release builds.
+  const MachineInstr *FirstLEA = nullptr;
+  for (auto &MI : MBB) {
+    if (!isLEA(MI))
+      continue;
+    if (!FirstLEA) {
+      FirstLEA = &MI;
+      continue;
+    }
+    if (LEAs.empty())
+      LEAs[getMemOpKey(*FirstLEA, 1)].push_back(
+          const_cast<MachineInstr *>(FirstLEA));
+    LEAs[getMemOpKey(MI, 1)].push_back(const_cast<MachineInstr *>(&MI));
+  }
+#ifndef NDEBUG
+  if (!LEAs.empty()) {
+    unsigned Pos = 0;
+    for (auto &MI : MBB)
+      InstrPos[&MI] = Pos += 2;
+  }
+#endif
 }
 
 // Try to find load and store instructions which recalculate addresses already
@@ -686,12 +714,17 @@ bool X86OptimizeLEAsImpl::runOnMachineFunction(
   TII = ST.getInstrInfo();
 
   // Process all basic blocks.
+  MemOpMap LEAs;
   for (auto &MBB : MF) {
-    MemOpMap LEAs;
-    InstrPos.clear();
+    if (!LEAs.empty())
+      LEAs.clear();
+    if (!InstrPos.empty())
+      InstrPos.clear();
+
+    bool OptForSize = llvm::shouldOptimizeForSize(&MBB, PSI, MBFI);
 
     // Find all LEA instructions in basic block.
-    findLEAs(MBB, LEAs);
+    findLEAs(MBB, LEAs, OptForSize);
 
     // If current basic block has no LEAs, move on to the next one.
     if (LEAs.empty())
@@ -702,7 +735,7 @@ bool X86OptimizeLEAsImpl::runOnMachineFunction(
 
     // Remove redundant address calculations. Do it only for -Os/-Oz since only
     // a code size gain is expected from this part of the pass.
-    if (llvm::shouldOptimizeForSize(&MBB, PSI, MBFI))
+    if (OptForSize)
       Changed |= removeRedundantAddrCalc(LEAs);
   }
 
