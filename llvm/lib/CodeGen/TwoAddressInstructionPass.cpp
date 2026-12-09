@@ -579,6 +579,8 @@ void TwoAddressInstructionImpl::removeMapRegEntry(
 /// After the MUL instruction, $rdx contains different value than in the COPY
 /// instruction. So %2 should not map to $rdx after MUL.
 void TwoAddressInstructionImpl::removeClobberedSrcRegMap(MachineInstr *MI) {
+  if (SrcRegMap.empty())
+    return;
   if (MI->isCopy()) {
     // If a virtual register is copied to its mapped physical register, it
     // doesn't change the potential coalescing between them, so we don't remove
@@ -880,12 +882,12 @@ void TwoAddressInstructionImpl::scanUses(Register DstReg) {
 /// potentially joined with r1 on the output side. It's worthwhile to commute
 /// 'add' to eliminate a copy.
 void TwoAddressInstructionImpl::processCopy(MachineInstr *MI) {
-  if (Processed.count(MI))
-    return;
-
   bool IsSrcPhys, IsDstPhys;
   Register SrcReg, DstReg;
   if (!isCopyToReg(*MI, SrcReg, DstReg, IsSrcPhys, IsDstPhys))
+    return;
+
+  if (Processed.count(MI))
     return;
 
   if (IsDstPhys && !IsSrcPhys) {
