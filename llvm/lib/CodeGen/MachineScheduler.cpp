@@ -1767,20 +1767,25 @@ updateScheduledPressure(const SUnit *SU,
           && NewMaxPressure[ID] <= (unsigned)std::numeric_limits<int16_t>::max())
         RegionCriticalPSets[CritIdx].setUnitInc(NewMaxPressure[ID]);
     }
-    unsigned Limit = RegClassInfo->getRegPressureSetLimit(ID);
-    if (NewMaxPressure[ID] >= Limit - 2) {
-      LLVM_DEBUG(dbgs() << "  " << TRI->getRegPressureSetName(ID) << ": "
-                        << NewMaxPressure[ID]
-                        << ((NewMaxPressure[ID] > Limit) ? " > " : " <= ")
-                        << Limit << "(+ " << BotRPTracker.getLiveThru()[ID]
-                        << " livethru)\n");
-    }
+    LLVM_DEBUG({
+      unsigned Limit = RegClassInfo->getRegPressureSetLimit(ID);
+      if (NewMaxPressure[ID] >= Limit - 2) {
+        dbgs() << "  " << TRI->getRegPressureSetName(ID) << ": "
+               << NewMaxPressure[ID]
+               << ((NewMaxPressure[ID] > Limit) ? " > " : " <= ") << Limit
+               << "(+ " << BotRPTracker.getLiveThru()[ID] << " livethru)\n";
+      }
+    });
   }
 }
 
 /// Update the PressureDiff array for liveness after scheduling this
 /// instruction.
 void ScheduleDAGMILive::updatePressureDiffs(ArrayRef<VRegMaskOrUnit> LiveUses) {
+  bool BotSlotComputed = false;
+  bool BotAtEnd = false;
+  SlotIndex BotSlot;
+
   for (const VRegMaskOrUnit &P : LiveUses) {
     /// FIXME: Currently assuming single-use physregs.
     if (!P.VRegOrUnit.isVirtualReg())
@@ -1802,36 +1807,54 @@ void ScheduleDAGMILive::updatePressureDiffs(ArrayRef<VRegMaskOrUnit> LiveUses) {
 
         PressureDiff &PDiff = getPressureDiff(&SU);
         PDiff.addPressureChange(VirtRegOrUnit(Reg), Decrement, &MRI);
-        if (llvm::any_of(PDiff, [](const PressureChange &Change) {
-              return Change.isValid();
-            }))
-          LLVM_DEBUG(dbgs()
-                         << "  UpdateRegPressure: " << SU << " "
-                         << printReg(Reg, TRI) << ':'
-                         << PrintLaneMask(P.LaneMask) << ' ' << *SU.getInstr();
-                     dbgs() << "                     to "; PDiff.dump(*TRI););
+        LLVM_DEBUG(
+            if (llvm::any_of(PDiff, [](const PressureChange &Change) {
+                  return Change.isValid();
+                })) {
+              dbgs() << "  UpdateRegPressure: " << SU << " "
+                     << printReg(Reg, TRI) << ':' << PrintLaneMask(P.LaneMask)
+                     << ' ' << *SU.getInstr();
+              dbgs() << "                     to ";
+              PDiff.dump(*TRI);
+            });
       }
     } else {
       assert(P.LaneMask.any());
       LLVM_DEBUG(dbgs() << "  LiveReg: " << printReg(Reg, TRI) << "\n");
+      auto UsesRange = make_range(VRegUses.find(Reg), VRegUses.end());
+      if (UsesRange.empty())
+        continue;
+      bool HasUnscheduledUse = false;
+      for (const VReg2SUnit &V2SU : UsesRange) {
+        if (!V2SU.SU->isScheduled && V2SU.SU != &ExitSU) {
+          HasUnscheduledUse = true;
+          break;
+        }
+      }
+      if (!HasUnscheduledUse)
+        continue;
+
       // This may be called before CurrentBottom has been initialized. However,
       // BotRPTracker must have a valid position. We want the value live into the
       // instruction or live out of the block, so ask for the previous
       // instruction's live-out.
-      const LiveInterval &LI = LIS->getInterval(Reg);
-      VNInfo *VNI;
-      MachineBasicBlock::const_iterator I =
-        nextIfDebug(BotRPTracker.getPos(), BB->end());
-      if (I == BB->end())
-        VNI = LI.getVNInfoBefore(LIS->getMBBEndIdx(BB));
-      else {
-        LiveQueryResult LRQ = LI.Query(LIS->getInstructionIndex(*I));
-        VNI = LRQ.valueIn();
+      if (!BotSlotComputed) {
+        BotSlotComputed = true;
+        MachineBasicBlock::const_iterator I =
+            nextIfDebug(BotRPTracker.getPos(), BB->end());
+        if (I == BB->end()) {
+          BotAtEnd = true;
+          BotSlot = LIS->getMBBEndIdx(BB);
+        } else {
+          BotSlot = LIS->getInstructionIndex(*I);
+        }
       }
+      const LiveInterval &LI = LIS->getInterval(Reg);
+      VNInfo *VNI = BotAtEnd ? LI.getVNInfoBefore(BotSlot)
+                             : LI.Query(BotSlot).valueIn();
       // RegisterPressureTracker guarantees that readsReg is true for LiveUses.
       assert(VNI && "No live value at use.");
-      for (const VReg2SUnit &V2SU
-           : make_range(VRegUses.find(Reg), VRegUses.end())) {
+      for (const VReg2SUnit &V2SU : UsesRange) {
         SUnit *SU = V2SU.SU;
         // If this use comes before the reaching def, it cannot be a last use,
         // so decrease its pressure change.
@@ -1841,13 +1864,15 @@ void ScheduleDAGMILive::updatePressureDiffs(ArrayRef<VRegMaskOrUnit> LiveUses) {
           if (LRQ.valueIn() == VNI) {
             PressureDiff &PDiff = getPressureDiff(SU);
             PDiff.addPressureChange(VirtRegOrUnit(Reg), true, &MRI);
-            if (llvm::any_of(PDiff, [](const PressureChange &Change) {
-                  return Change.isValid();
-                }))
-              LLVM_DEBUG(dbgs() << "  UpdateRegPressure: " << *SU << " "
-                                << *SU->getInstr();
-                         dbgs() << "                     to ";
-                         PDiff.dump(*TRI););
+            LLVM_DEBUG(
+                if (llvm::any_of(PDiff, [](const PressureChange &Change) {
+                      return Change.isValid();
+                    })) {
+                  dbgs() << "  UpdateRegPressure: " << *SU << " "
+                         << *SU->getInstr();
+                  dbgs() << "                     to ";
+                  PDiff.dump(*TRI);
+                });
           }
         }
       }
