@@ -7943,23 +7943,16 @@ static bool simplifySwitchOfPowersOfTwo(SwitchInst *SI, IRBuilder<> &Builder,
   LLVMContext &Context = SI->getContext();
   auto *CondTy = cast<IntegerType>(Condition->getType());
 
-  if (CondTy->getIntegerBitWidth() > 64 ||
-      !DL.fitsInLegalInteger(CondTy->getIntegerBitWidth()))
-    return false;
-
-  // Ensure trailing zeroes count intrinsic emission is not too expensive.
-  IntrinsicCostAttributes Attrs(Intrinsic::cttz, CondTy,
-                                {Condition, ConstantInt::getTrue(Context)});
-  if (TTI.getIntrinsicInstrCost(Attrs, TTI::TCK_SizeAndLatency) >
-      TTI::TCC_Basic * 2)
-    return false;
-
   // Only bother with this optimization if there are more than 3 switch cases.
   // SDAG will start emitting jump tables for 4 or more cases.
   if (SI->getNumCases() < 4)
     return false;
 
-  // Check that switch cases are powers of two.
+  if (CondTy->getIntegerBitWidth() > 64 ||
+      !DL.fitsInLegalInteger(CondTy->getIntegerBitWidth()))
+    return false;
+
+  // Check that switch cases are powers of two before querying TTI cost.
   SmallVector<uint64_t, 4> Values;
   for (const auto &Case : SI->cases()) {
     uint64_t CaseValue = Case.getCaseValue()->getValue().getZExtValue();
@@ -7968,6 +7961,13 @@ static bool simplifySwitchOfPowersOfTwo(SwitchInst *SI, IRBuilder<> &Builder,
     else
       return false;
   }
+
+  // Ensure trailing zeroes count intrinsic emission is not too expensive.
+  IntrinsicCostAttributes Attrs(Intrinsic::cttz, CondTy,
+                                {Condition, ConstantInt::getTrue(Context)});
+  if (TTI.getIntrinsicInstrCost(Attrs, TTI::TCK_SizeAndLatency) >
+      TTI::TCC_Basic * 2)
+    return false;
 
   // isSwichDense requires case values to be sorted.
   llvm::sort(Values);
