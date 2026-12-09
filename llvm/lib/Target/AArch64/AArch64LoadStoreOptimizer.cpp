@@ -111,7 +111,7 @@ struct AArch64LoadStoreOpt {
   const AArch64Subtarget *Subtarget;
 
   // Track which register units have been modified and used.
-  LiveRegUnits ModifiedRegUnits, UsedRegUnits;
+  LiveRegUnits ModifiedRegUnits, UsedRegUnits, UsedInBetween;
   LiveRegUnits DefinedInBB;
 
   // Scan the instructions looking for a load/store that can be combined
@@ -2016,8 +2016,20 @@ AArch64LoadStoreOpt::findMatchingInsn(MachineBasicBlock::iterator I,
     MaybeCanRename = {false};
 
   SmallPtrSet<const TargetRegisterClass *, 5> RequiredClasses;
-  LiveRegUnits UsedInBetween;
-  UsedInBetween.init(*TRI);
+  bool UsedInBetweenReady = false;
+  MachineBasicBlock::iterator UsedInBetweenPos = MBBI;
+  auto EnsureUsedInBetween = [&](MachineBasicBlock::iterator TargetIt) {
+    if (!UsedInBetweenReady) {
+      UsedInBetween.clear();
+      UsedInBetweenReady = true;
+    }
+    while (UsedInBetweenPos != TargetIt) {
+      UsedInBetween.accumulate(*UsedInBetweenPos);
+      UsedInBetweenPos = next_nodbg(UsedInBetweenPos, E);
+    }
+    UsedInBetween.accumulate(*TargetIt);
+    UsedInBetweenPos = next_nodbg(TargetIt, E);
+  };
 
   Flags.clearRenameReg();
 
@@ -2034,8 +2046,6 @@ AArch64LoadStoreOpt::findMatchingInsn(MachineBasicBlock::iterator I,
        MBBI = next_nodbg(MBBI, E)) {
     MachineInstr &MI = *MBBI;
     LLVM_DEBUG(dbgs() << "Analysing 2nd insn: "; MI.dump());
-
-    UsedInBetween.accumulate(MI);
 
     // Don't count transient instructions towards the search limit since there
     // may be different numbers of them if e.g. debug information is present.
@@ -2183,6 +2193,7 @@ AArch64LoadStoreOpt::findMatchingInsn(MachineBasicBlock::iterator I,
           // opportunity to allow the renaming of Reg between FirstMI and MI
           // and combine MI into FirstMI; otherwise bail and keep looking.
           if (SameLoadReg) {
+            EnsureUsedInBetween(MBBI);
             std::optional<MCPhysReg> RenameReg =
                 findRenameRegForSameLdStRegPair(MaybeCanRename, FirstMI, MI,
                                                 Reg, DefinedInBB, UsedInBetween,
@@ -2223,6 +2234,7 @@ AArch64LoadStoreOpt::findMatchingInsn(MachineBasicBlock::iterator I,
             return MBBI;
           }
 
+          EnsureUsedInBetween(MBBI);
           std::optional<MCPhysReg> RenameReg = findRenameRegForSameLdStRegPair(
               MaybeCanRename, FirstMI, MI, Reg, DefinedInBB, UsedInBetween,
               RequiredClasses, TRI);
@@ -3351,6 +3363,7 @@ bool AArch64LoadStoreOpt::runOnMachineFunction(MachineFunction &Fn) {
   // or store.
   ModifiedRegUnits.init(*TRI);
   UsedRegUnits.init(*TRI);
+  UsedInBetween.init(*TRI);
   DefinedInBB.init(*TRI);
 
   bool Modified = false;
