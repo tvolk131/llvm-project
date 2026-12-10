@@ -338,6 +338,7 @@ public:
   /// Initialize available analysis information.
   void initializeAnalysisInfo() {
     AvailableAnalysis.clear();
+    MutableAvailableAnalysis.clear();
     NumImmutableAvailable = 0;
     llvm::fill(InheritedAnalysis, nullptr);
     llvm::fill(InheritedManagers, nullptr);
@@ -427,6 +428,10 @@ public:
       StringMap<std::pair<unsigned, unsigned>> &FunctionToInstrCount,
       Function *F = nullptr);
 
+  /// Record that an AnalysisResolver belonging to this manager was cleared.
+  void noteAnalysisImplsCleared() { ++AnalysisClearEpoch; }
+  uint64_t getAnalysisClearEpoch() const { return AnalysisClearEpoch; }
+
 protected:
   // Top level manager.
   PMTopLevelManager *TPM = nullptr;
@@ -466,8 +471,16 @@ private:
   // scheduled to run.
   DenseMap<AnalysisID, Pass*> AvailableAnalysis;
 
+  // Non-immutable analysis IDs currently stored in AvailableAnalysis, allowing
+  // removeNotPreservedAnalysis to avoid scanning the full DenseMap table.
+  SmallVector<AnalysisID, 8> MutableAvailableAnalysis;
+
   // Number of ImmutablePass entries currently stored in AvailableAnalysis.
   unsigned NumImmutableAvailable = 0;
+
+  // Monotonic counter bumped whenever any AnalysisResolver for this manager
+  // clears its AnalysisImpls cache.
+  uint64_t AnalysisClearEpoch = 1;
 
   // Collection of higher level analysis used by the pass managed by
   // this manager.
@@ -539,18 +552,18 @@ public:
 
 private:
   // Cached per-pass metadata populated lazily across functions. Invalidated
-  // whenever PMTopLevelManager::getLastUserEpoch() changes; ResolverGeneration
-  // detects external or cleanup()-driven clearAnalysisImpls() calls.
+  // whenever PMTopLevelManager::getLastUserEpoch() or
+  // PMDataManager::getAnalysisClearEpoch() changes.
   struct CachedPassInfo {
     const AnalysisUsage *AnUsage = nullptr;
     SmallVector<Pass *, 4> LastUses;
-    uint64_t ResolverGeneration = 0;
     bool LastUsesComputed = false;
     bool AllRequiredInitialized = false;
     bool IsSelfOnlyLastUse = false;
   };
   SmallVector<CachedPassInfo, 0> CachedPasses;
   uint64_t CachedLastUserEpoch = 0;
+  uint64_t CachedAnalysisClearEpoch = 0;
 };
 }
 

@@ -187,10 +187,7 @@ public:
   }
 
   /// Clear cache that is used to connect a pass to the analysis (PassInfo).
-  void clearAnalysisImpls() {
-    AnalysisImpls.clear();
-    ++Generation;
-  }
+  LLVM_ABI void clearAnalysisImpls();
 
   /// Monotonically increasing counter bumped whenever AnalysisImpls is cleared.
   uint64_t getGeneration() const { return Generation; }

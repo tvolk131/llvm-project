@@ -866,11 +866,24 @@ void PMDataManager::recordAvailableAnalysis(Pass *P) {
   if (Inserted) {
     if (P->getAsImmutablePass() != nullptr)
       ++NumImmutableAvailable;
+    else
+      MutableAvailableAnalysis.push_back(PI);
   } else if (It->second != P) {
     bool OldImm = It->second->getAsImmutablePass() != nullptr;
     bool NewImm = P->getAsImmutablePass() != nullptr;
-    if (OldImm != NewImm)
-      NumImmutableAvailable += NewImm ? 1 : -1;
+    if (OldImm != NewImm) {
+      if (NewImm) {
+        ++NumImmutableAvailable;
+        auto MIt = llvm::find(MutableAvailableAnalysis, PI);
+        if (MIt != MutableAvailableAnalysis.end()) {
+          *MIt = MutableAvailableAnalysis.back();
+          MutableAvailableAnalysis.pop_back();
+        }
+      } else {
+        --NumImmutableAvailable;
+        MutableAvailableAnalysis.push_back(PI);
+      }
+    }
     It->second = P;
   }
 }
@@ -922,26 +935,35 @@ void PMDataManager::removeNotPreservedAnalysis(Pass *P,
 
   const AnalysisUsage::VectorType &PreservedSet = AnUsage.getPreservedSet();
   auto PruneManager = [&](PMDataManager *DM) {
-    if (!DM || DM->AvailableAnalysis.size() == DM->NumImmutableAvailable)
+    if (!DM || DM->MutableAvailableAnalysis.empty())
       return;
-    if (PreservedSet.empty() && DM->NumImmutableAvailable == 0 &&
-        PassDebugging < Details) {
-      DM->AvailableAnalysis.clear();
+    if (PreservedSet.empty() && PassDebugging < Details) {
+      if (DM->NumImmutableAvailable == 0) {
+        DM->AvailableAnalysis.clear();
+      } else {
+        for (AnalysisID ID : DM->MutableAvailableAnalysis)
+          DM->AvailableAnalysis.erase(ID);
+      }
+      DM->MutableAvailableAnalysis.clear();
       return;
     }
-    const bool HasImmutable = DM->NumImmutableAvailable != 0;
-    DM->AvailableAnalysis.remove_if([&](const auto &Entry) {
-      if ((HasImmutable && Entry.second->getAsImmutablePass() != nullptr) ||
-          (!PreservedSet.empty() && is_contained(PreservedSet, Entry.first)))
-        return false;
-      // Remove this analysis
-      if (PassDebugging >= Details) {
-        Pass *S = Entry.second;
+    for (size_t I = DM->MutableAvailableAnalysis.size(); I > 0; --I) {
+      AnalysisID ID = DM->MutableAvailableAnalysis[I - 1];
+      if (!PreservedSet.empty() && is_contained(PreservedSet, ID))
+        continue;
+      auto It = DM->AvailableAnalysis.find(ID);
+      assert(It != DM->AvailableAnalysis.end() &&
+             "MutableAvailableAnalysis out of sync with AvailableAnalysis");
+      if (LLVM_UNLIKELY(PassDebugging >= Details)) {
+        Pass *S = It->second;
         dbgs() << " -- '" << P->getPassName() << "' is not preserving '";
         dbgs() << S->getPassName() << "'\n";
       }
-      return true;
-    });
+      DM->AvailableAnalysis.erase(It);
+      DM->MutableAvailableAnalysis[I - 1] =
+          DM->MutableAvailableAnalysis.back();
+      DM->MutableAvailableAnalysis.pop_back();
+    }
   };
   PruneManager(this);
   for (PMDataManager *IM : InheritedManagers) {
@@ -998,8 +1020,15 @@ void PMDataManager::freePass(Pass *P, StringRef Msg,
   // Remove the pass itself (if it is not already removed).
   auto It = AvailableAnalysis.find(P->getPassID());
   if (It != AvailableAnalysis.end()) {
-    if (It->second->getAsImmutablePass() != nullptr)
+    if (It->second->getAsImmutablePass() != nullptr) {
       --NumImmutableAvailable;
+    } else {
+      auto MIt = llvm::find(MutableAvailableAnalysis, It->first);
+      if (MIt != MutableAvailableAnalysis.end()) {
+        *MIt = MutableAvailableAnalysis.back();
+        MutableAvailableAnalysis.pop_back();
+      }
+    }
     AvailableAnalysis.erase(It);
   }
 }
@@ -1294,6 +1323,12 @@ PMDataManager::~PMDataManager() {
 //===----------------------------------------------------------------------===//
 // NOTE: Is this the right place to define this method ?
 // getAnalysisIfAvailable - Return analysis result or null if it doesn't exist.
+void AnalysisResolver::clearAnalysisImpls() {
+  AnalysisImpls.clear();
+  ++Generation;
+  PM.noteAnalysisImplsCleared();
+}
+
 Pass *AnalysisResolver::getAnalysisIfAvailable(AnalysisID ID) const {
   return PM.findAnalysisPass(ID, true);
 }
@@ -1409,9 +1444,12 @@ bool FPPassManager::runOnFunction(Function &F) {
   llvm::TimeTraceScope FunctionScope("OptFunction", Name);
   SmallString<0> BeforeStr, AfterStr;
   uint64_t LastUserEpoch = TPM->getLastUserEpoch();
-  if (CachedLastUserEpoch != LastUserEpoch) {
+  uint64_t AnalysisClearEpoch = getAnalysisClearEpoch();
+  if (CachedLastUserEpoch != LastUserEpoch ||
+      CachedAnalysisClearEpoch != AnalysisClearEpoch) {
     CachedPasses.clear();
     CachedLastUserEpoch = LastUserEpoch;
+    CachedAnalysisClearEpoch = AnalysisClearEpoch;
   }
   if (CachedPasses.size() < getNumContainedPasses())
     CachedPasses.resize(getNumContainedPasses());
@@ -1444,17 +1482,12 @@ bool FPPassManager::runOnFunction(Function &F) {
     }
 
     // Because AnalysisResolver::findImplPass() is first-match and entries are
-    // only removed by clearAnalysisImpls() (which bumps Generation), once all
-    // required analyses resolve we can skip re-initializing until cleared.
-    AnalysisResolver *AR = FP->getResolver();
-    assert(AR && "Analysis Resolver is not set");
-    if (LLVM_UNLIKELY(!CachedPasses[Index].AllRequiredInitialized ||
-                      AR->getGeneration() !=
-                          CachedPasses[Index].ResolverGeneration)) {
-      CachedPasses[Index].ResolverGeneration = AR->getGeneration();
+    // only removed by clearAnalysisImpls() (which bumps AnalysisClearEpoch),
+    // once all required analyses resolve we can skip re-initializing until
+    // cleared.
+    if (LLVM_UNLIKELY(!CachedPasses[Index].AllRequiredInitialized))
       CachedPasses[Index].AllRequiredInitialized =
           initializeAnalysisImpl(FP, *AnUsage);
-    }
 
     // For --print-changed, capture the IR before the pass. Skip analyses (like
     // the new pass manager) and passes with no registry info (pass managers and
@@ -1533,14 +1566,16 @@ bool FPPassManager::runOnFunction(Function &F) {
 #ifndef NDEBUG
     verifyPreservedAnalysis(FP);
 #endif
-    if (LocalChanged)
+    if (LocalChanged && !AnUsage->getPreservesAll())
       removeNotPreservedAnalysis(FP, *AnUsage);
 
     // Re-check schedule epoch and size after FP->runOnFunction() in case a
-    // pass dynamically modified the pass schedule.
-    if (LLVM_UNLIKELY(CachedLastUserEpoch != TPM->getLastUserEpoch())) {
+    // pass dynamically modified the pass schedule or cleared a resolver.
+    if (LLVM_UNLIKELY(CachedLastUserEpoch != TPM->getLastUserEpoch() ||
+                      CachedAnalysisClearEpoch != getAnalysisClearEpoch())) {
       CachedPasses.clear();
       CachedLastUserEpoch = TPM->getLastUserEpoch();
+      CachedAnalysisClearEpoch = getAnalysisClearEpoch();
     }
     if (LLVM_UNLIKELY(Index >= CachedPasses.size()))
       CachedPasses.resize(getNumContainedPasses());
