@@ -41,6 +41,9 @@ public:
 
   /// Access the list of branches which affect this value.
   ArrayRef<CondBrInst *> conditionsFor(const Value *V) const {
+    if (AffectedValues.empty())
+      return ArrayRef<CondBrInst *>();
+
     auto AVI = AffectedValues.find_as(const_cast<Value *>(V));
     if (AVI == AffectedValues.end())
       return ArrayRef<CondBrInst *>();
