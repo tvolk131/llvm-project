@@ -5799,7 +5799,7 @@ bool InstCombinerImpl::run() {
       // reduce the number of uses and thus allow other folds to trigger.
       // Note that eraseInstFromFunction() may push additional instructions on
       // the deferred worklist, so this will DCE whole instruction chains.
-      if (isInstructionTriviallyDead(I, &TLI)) {
+      if (I->use_empty() && isInstructionTriviallyDead(I, &TLI)) {
         eraseInstFromFunction(*I);
         ++NumDeadInst;
         continue;
@@ -5812,7 +5812,7 @@ bool InstCombinerImpl::run() {
     if (I == nullptr) continue;  // skip null values.
 
     // Check to see if we can DCE the instruction.
-    if (isInstructionTriviallyDead(I, &TLI)) {
+    if (I->use_empty() && isInstructionTriviallyDead(I, &TLI)) {
       eraseInstFromFunction(*I);
       ++NumDeadInst;
       continue;
@@ -5826,7 +5826,8 @@ bool InstCombinerImpl::run() {
     // Return the UserBlock if successful.
     auto getOptionalSinkBlockForInst =
         [this](Instruction *I) -> std::optional<BasicBlock *> {
-      if (!CLOpts.code_sinking)
+      if (!CLOpts.code_sinking || I->use_empty() ||
+          isa<PHINode, AllocaInst>(I) || I->isEHPad() || I->isTerminator())
         return std::nullopt;
 
       BasicBlock *BB = I->getParent();
@@ -5835,7 +5836,7 @@ bool InstCombinerImpl::run() {
 
       for (Use &U : I->uses()) {
         User *User = U.getUser();
-        if (User->isDroppable()) {
+        if (isa<CallInst>(User) && User->isDroppable()) {
           // Do not sink if there are dereferenceable assumes that would be
           // removed.
           auto II = dyn_cast<IntrinsicInst>(User);
@@ -5930,14 +5931,17 @@ bool InstCombinerImpl::run() {
         // We copy the old instruction's DebugLoc to the new instruction, unless
         // InstCombine already assigned a DebugLoc to it, in which case we
         // should trust the more specifically selected DebugLoc.
-        Result->setDebugLoc(Result->getDebugLoc().orElse(I->getDebugLoc()));
+        if (I->getDebugLoc())
+          Result->setDebugLoc(Result->getDebugLoc().orElse(I->getDebugLoc()));
         // We also copy annotation metadata to the new instruction.
-        Result->copyMetadata(*I, LLVMContext::MD_annotation);
+        if (I->hasMetadata())
+          Result->copyMetadata(*I, LLVMContext::MD_annotation);
         // Everything uses the new instruction now.
         I->replaceAllUsesWith(Result);
 
         // Move the name to the new instruction first.
-        Result->takeName(I);
+        if (I->hasName() || Result->hasName())
+          Result->takeName(I);
 
         // Insert the new instruction into the basic block...
         BasicBlock *InstParent = I->getParent();
