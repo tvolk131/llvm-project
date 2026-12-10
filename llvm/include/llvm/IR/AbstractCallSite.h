@@ -226,6 +226,9 @@ public:
 /// Apply function Func to each CB's callback call site.
 template <typename UnaryFunction>
 void forEachCallbackCallSite(const CallBase &CB, UnaryFunction Func) {
+  const Function *Callee = CB.getCalledFunction();
+  if (!Callee || !Callee->hasMetadata())
+    return;
   SmallVector<const Use *, 4u> CallbackUses;
   AbstractCallSite::getCallbackUses(CB, CallbackUses);
   for (const Use *U : CallbackUses) {
