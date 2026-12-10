@@ -434,10 +434,9 @@ void DemandedBits::performAnalysis() {
       Type *T = OI->getType();
       if (T->isIntOrIntVectorTy()) {
         unsigned BitWidth = T->getScalarSizeInBits();
-        APInt AB = APInt::getAllOnes(BitWidth);
-        if (InputIsKnownDead) {
-          AB = APInt(BitWidth, 0);
-        } else {
+        APInt AB = InputIsKnownDead ? APInt::getZero(BitWidth)
+                                    : APInt::getAllOnes(BitWidth);
+        if (!InputIsKnownDead) {
           // Bits of each operand that are used to compute alive bits of the
           // output are alive, all others are dead.
           determineLiveOperandBits(UserI, OI, OI.getOperandNo(), AOut, AB,
@@ -446,7 +445,7 @@ void DemandedBits::performAnalysis() {
           // Keep track of uses which have no demanded bits.
           if (AB.isZero())
             DeadUses.insert(&OI);
-          else
+          else if (!DeadUses.empty())
             DeadUses.erase(&OI);
         }
 
@@ -455,8 +454,11 @@ void DemandedBits::performAnalysis() {
           // been previously visited), then re-queue the operand to be visited
           // again.
           auto Res = AliveBits.try_emplace(I);
-          if (Res.second || (AB |= Res.first->second) != Res.first->second) {
+          if (Res.second) {
             Res.first->second = std::move(AB);
+            Worklist.insert(I);
+          } else if (!AB.isSubsetOf(Res.first->second)) {
+            Res.first->second |= AB;
             Worklist.insert(I);
           }
         }
