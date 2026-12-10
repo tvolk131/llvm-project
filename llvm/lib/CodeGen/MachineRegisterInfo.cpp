@@ -541,9 +541,13 @@ bool MachineRegisterInfo::isConstantPhysReg(MCRegister PhysReg) const {
   if (TRI->isConstantPhysReg(PhysReg))
     return true;
 
+  // Fast-path PhysReg itself before constructing MCRegAliasIterator.
+  if (!def_empty(PhysReg) || isAllocatable(PhysReg))
+    return false;
+
   // Check if any overlapping register is modified, or allocatable so it may be
   // used later.
-  for (MCRegAliasIterator AI(PhysReg, TRI, true);
+  for (MCRegAliasIterator AI(PhysReg, TRI, false);
        AI.isValid(); ++AI)
     if (!def_empty(*AI) || isAllocatable(*AI))
       return false;
