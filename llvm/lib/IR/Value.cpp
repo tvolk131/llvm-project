@@ -1213,6 +1213,22 @@ void ValueHandleBase::RemoveFromUseList() {
   }
 }
 
+void ValueHandleBase::ReplaceInUseList(ValueHandleBase &RHS) noexcept {
+  assert(getValPtr() && getValPtr() == RHS.getValPtr() &&
+         "Invalid handle replacement");
+  ValueHandleBase **PrevPtr = RHS.getPrevPtr();
+  assert(PrevPtr && "Handle list is null?");
+  auto [OldPtr, IsHead] = ValueHandleHead::exchange(PrevPtr, this);
+  assert(OldPtr == &RHS && "List invariant broken");
+  (void)OldPtr;
+  (void)IsHead;
+  setPrevPtr(PrevPtr);
+  Next = RHS.Next;
+  if (Next)
+    Next->setPrevPtr(&Next);
+  RHS.clearValPtr();
+}
+
 void ValueHandleBase::ValueIsDeleted(Value *V) {
   assert(V->HasValueHandle && "Should only be called if ValueHandles present");
 

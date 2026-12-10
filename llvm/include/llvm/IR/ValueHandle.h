@@ -48,13 +48,10 @@ protected:
       AddToExistingUseList(RHS.getPrevPtr());
   }
 
-  ValueHandleBase(HandleBaseKind Kind, ValueHandleBase &&RHS)
+  ValueHandleBase(HandleBaseKind Kind, ValueHandleBase &&RHS) noexcept
       : PrevPair(nullptr, Kind), Val(RHS.getValPtr()) {
-    if (isValid(getValPtr())) {
-      AddToExistingUseList(RHS.getPrevPtr());
-      RHS.RemoveFromUseList();
-      RHS.clearValPtr();
-    }
+    if (isValid(getValPtr()))
+      ReplaceInUseList(RHS);
   }
 
 private:
@@ -100,7 +97,7 @@ public:
     return getValPtr();
   }
 
-  Value *operator=(ValueHandleBase &&RHS) {
+  Value *operator=(ValueHandleBase &&RHS) noexcept {
     if (getValPtr() == RHS.getValPtr()) {
       if (this != &RHS) {
         if (isValid(RHS.getValPtr()))
@@ -112,11 +109,8 @@ public:
     if (isValid(getValPtr()))
       RemoveFromUseList();
     setValPtr(RHS.getValPtr());
-    if (isValid(getValPtr())) {
-      AddToExistingUseList(RHS.getPrevPtr());
-      RHS.RemoveFromUseList();
-      RHS.clearValPtr();
-    }
+    if (isValid(getValPtr()))
+      ReplaceInUseList(RHS);
     return getValPtr();
   }
 
@@ -163,6 +157,9 @@ private:
 
   /// Add this ValueHandle to the use list for V.
   LLVM_ABI void AddToUseList();
+
+  /// Replace RHS in its current use list in place and clear RHS.
+  LLVM_ABI void ReplaceInUseList(ValueHandleBase &RHS) noexcept;
 };
 
 /// A nullable Value handle that is nullable.
@@ -175,8 +172,13 @@ public:
   WeakVH(Value *P) : ValueHandleBase(Weak, P) {}
   WeakVH(const WeakVH &RHS)
       : ValueHandleBase(Weak, RHS) {}
+  WeakVH(WeakVH &&RHS) noexcept : ValueHandleBase(Weak, std::move(RHS)) {}
 
   WeakVH &operator=(const WeakVH &RHS) = default;
+  WeakVH &operator=(WeakVH &&RHS) noexcept {
+    ValueHandleBase::operator=(std::move(RHS));
+    return *this;
+  }
 
   Value *operator=(Value *RHS) {
     return ValueHandleBase::operator=(RHS);
@@ -227,8 +229,14 @@ public:
   WeakTrackingVH(Value *P) : ValueHandleBase(WeakTracking, P) {}
   WeakTrackingVH(const WeakTrackingVH &RHS)
       : ValueHandleBase(WeakTracking, RHS) {}
+  WeakTrackingVH(WeakTrackingVH &&RHS) noexcept
+      : ValueHandleBase(WeakTracking, std::move(RHS)) {}
 
   WeakTrackingVH &operator=(const WeakTrackingVH &RHS) = default;
+  WeakTrackingVH &operator=(WeakTrackingVH &&RHS) noexcept {
+    ValueHandleBase::operator=(std::move(RHS));
+    return *this;
+  }
 
   Value *operator=(Value *RHS) {
     return ValueHandleBase::operator=(RHS);
@@ -304,12 +312,14 @@ public:
   AssertingVH() : ValueHandleBase(Assert) {}
   AssertingVH(ValueTy *P) : ValueHandleBase(Assert, GetAsValue(P)) {}
   AssertingVH(const AssertingVH &RHS) : ValueHandleBase(Assert, RHS) {}
-  AssertingVH(AssertingVH &&RHS) : ValueHandleBase(Assert, std::move(RHS)) {}
+  AssertingVH(AssertingVH &&RHS) noexcept
+      : ValueHandleBase(Assert, std::move(RHS)) {}
 #else
   AssertingVH() : ThePtr(nullptr) {}
   AssertingVH(ValueTy *P) : ThePtr(GetAsValue(P)) {}
   AssertingVH(const AssertingVH &) = default;
-  AssertingVH(AssertingVH &&RHS) : ThePtr(std::exchange(RHS.ThePtr, nullptr)) {}
+  AssertingVH(AssertingVH &&RHS) noexcept
+      : ThePtr(std::exchange(RHS.ThePtr, nullptr)) {}
 #endif
 
   operator ValueTy*() const {
