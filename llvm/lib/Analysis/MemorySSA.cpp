@@ -1429,62 +1429,83 @@ template <typename AliasAnalysisType>
 MemoryUseOrDef *MemorySSA::createNewAccess(Instruction *I,
                                            AliasAnalysisType *AAP,
                                            const MemoryUseOrDef *Template) {
-  // The assume intrinsic has a control dependency which we model by claiming
-  // that it writes arbitrarily. Debuginfo intrinsics may be considered
-  // clobbers when we have a nonstandard AA pipeline. Ignore these fake memory
-  // dependencies here.
-  // FIXME: Replace this special casing with a more accurate modelling of
-  // assume's control dependency.
-  if (IntrinsicInst *II = dyn_cast<IntrinsicInst>(I)) {
-    switch (II->getIntrinsicID()) {
-    default:
-      break;
-    case Intrinsic::allow_runtime_check:
-    case Intrinsic::allow_ubsan_check:
-    case Intrinsic::assume:
-    case Intrinsic::experimental_noalias_scope_decl:
-    case Intrinsic::pseudoprobe:
-      return nullptr;
-    }
-  }
-
-  // Using a nonstandard AA pipelines might leave us with unexpected modref
-  // results for I, so add a check to not model instructions that may not read
-  // from or write to memory. This is necessary for correctness.
-  if (!I->mayReadFromMemory() && !I->mayWriteToMemory())
+  bool Def = false, Use = false;
+  switch (I->getOpcode()) {
+  default:
     return nullptr;
-
-  bool Def, Use;
-  if (Template) {
-    Def = isa<MemoryDef>(Template);
-    Use = isa<MemoryUse>(Template);
-#if !defined(NDEBUG)
-    ModRefInfo ModRef = AAP->getModRefInfo(I, std::nullopt);
-    bool DefCheck, UseCheck;
-    DefCheck = isModSet(ModRef) || isOrdered(I);
-    UseCheck = isRefSet(ModRef);
-    // Memory accesses should only be reduced and can not be increased since AA
-    // just might return better results as a result of some transformations.
-    assert((Def == DefCheck || !DefCheck) &&
-           "Memory accesses should only be reduced");
-    if (!Def && Use != UseCheck) {
-      // New Access should not have more power than template access
-      assert(!UseCheck && "Invalid template");
+  case Instruction::Load:
+    if (!Template) {
+      Def = !cast<LoadInst>(I)->isUnordered();
+      Use = true;
+      break;
     }
+    goto UseTemplate;
+  case Instruction::Store:
+    if (!Template) {
+      Def = true;
+      break;
+    }
+    goto UseTemplate;
+  case Instruction::Call:
+    // The assume intrinsic has a control dependency which we model by claiming
+    // that it writes arbitrarily. Debuginfo intrinsics may be considered
+    // clobbers when we have a nonstandard AA pipeline. Ignore these fake memory
+    // dependencies here.
+    // FIXME: Replace this special casing with a more accurate modelling of
+    // assume's control dependency.
+    if (IntrinsicInst *II = dyn_cast<IntrinsicInst>(I)) {
+      switch (II->getIntrinsicID()) {
+      default:
+        break;
+      case Intrinsic::allow_runtime_check:
+      case Intrinsic::allow_ubsan_check:
+      case Intrinsic::assume:
+      case Intrinsic::experimental_noalias_scope_decl:
+      case Intrinsic::pseudoprobe:
+        return nullptr;
+      }
+    }
+    [[fallthrough]];
+  case Instruction::Invoke:
+  case Instruction::CallBr:
+    // Using a nonstandard AA pipeline might leave us with unexpected modref
+    // results for I, so add a check to not model instructions that may not read
+    // from or write to memory. This is necessary for correctness.
+    if (!I->mayReadOrWriteMemory())
+      return nullptr;
+    [[fallthrough]];
+  case Instruction::Fence:
+  case Instruction::AtomicCmpXchg:
+  case Instruction::AtomicRMW:
+  case Instruction::VAArg:
+  case Instruction::CatchPad:
+  case Instruction::CatchRet:
+  UseTemplate:
+    if (Template) {
+      Def = isa<MemoryDef>(Template);
+      Use = isa<MemoryUse>(Template);
+#if !defined(NDEBUG)
+      ModRefInfo ModRef = AAP->getModRefInfo(I, std::nullopt);
+      bool DefCheck, UseCheck;
+      DefCheck = isModSet(ModRef) || isOrdered(I);
+      UseCheck = isRefSet(ModRef);
+      // Memory accesses should only be reduced and can not be increased since
+      // AA just might return better results as a result of some
+      // transformations.
+      assert((Def == DefCheck || !DefCheck) &&
+             "Memory accesses should only be reduced");
+      if (!Def && Use != UseCheck) {
+        // New Access should not have more power than template access
+        assert(!UseCheck && "Invalid template");
+      }
 #endif
-  } else {
-    // Find out what affect this instruction has on memory.
-    ModRefInfo ModRef = AAP->getModRefInfo(I, std::nullopt);
-    // The isOrdered check is used to ensure that volatiles end up as defs
-    // (atomics end up as ModRef right now anyway).  Until we separate the
-    // ordering chain from the memory chain, this enables people to see at least
-    // some relative ordering to volatiles.  Note that getClobberingMemoryAccess
-    // will still give an answer that bypasses other volatile loads.  TODO:
-    // Separate memory aliasing and ordering into two different chains so that
-    // we can precisely represent both "what memory will this read/write/is
-    // clobbered by" and "what instructions can I move this past".
-    Def = isModSet(ModRef) || isOrdered(I);
-    Use = isRefSet(ModRef);
+    } else {
+      // Find out what affect this instruction has on memory.
+      ModRefInfo ModRef = AAP->getModRefInfo(I, std::nullopt);
+      Def = isModSet(ModRef) || isOrdered(I);
+      Use = isRefSet(ModRef);
+    }
+    break;
   }
 
   // It's possible for an instruction to not modify memory at all. During
