@@ -5768,45 +5768,72 @@ static bool isSameUnderlyingObjectInLoop(const PHINode *PN,
 const Value *llvm::getUnderlyingObject(const Value *V, unsigned MaxLookup,
                                        bool MustPreserveProvenance) {
   for (unsigned Count = 0; MaxLookup == 0 || Count < MaxLookup; ++Count) {
-    if (auto *GEP = dyn_cast<GEPOperator>(V)) {
-      const Value *PtrOp = GEP->getPointerOperand();
+    switch (V->getValueID()) {
+    case Value::InstructionVal + Instruction::GetElementPtr: {
+      const Value *PtrOp = cast<GetElementPtrInst>(V)->getPointerOperand();
       if (!PtrOp->getType()->isPointerTy()) // Only handle scalar pointer base.
         return V;
       V = PtrOp;
-    } else if (Operator::getOpcode(V) == Instruction::BitCast ||
-               Operator::getOpcode(V) == Instruction::AddrSpaceCast) {
-      Value *NewV = cast<Operator>(V)->getOperand(0);
+      break;
+    }
+    case Value::InstructionVal + Instruction::BitCast:
+    case Value::InstructionVal + Instruction::AddrSpaceCast: {
+      Value *NewV = cast<Instruction>(V)->getOperand(0);
       if (!NewV->getType()->isPointerTy())
         return V;
       V = NewV;
-    } else if (auto *GA = dyn_cast<GlobalAlias>(V)) {
+      break;
+    }
+    case Value::InstructionVal + Instruction::PHI: {
+      auto *PHI = cast<PHINode>(V);
+      // Look through single-arg phi nodes created by LCSSA.
+      if (PHI->getNumIncomingValues() == 1) {
+        V = PHI->getIncomingValue(0);
+        continue;
+      }
+      return V;
+    }
+    case Value::InstructionVal + Instruction::Call:
+    case Value::InstructionVal + Instruction::Invoke:
+    case Value::InstructionVal + Instruction::CallBr: {
+      // CaptureTracking can know about special capturing properties of some
+      // intrinsics like launder.invariant.group, that can't be expressed with
+      // the attributes, but have properties like returning aliasing pointer.
+      // Because some analysis may assume that nocaptured pointer is not
+      // returned from some special intrinsic (because function would have to
+      // be marked with returns attribute), it is crucial to use this function
+      // because it should be in sync with CaptureTracking. Not using it may
+      // cause weird miscompilations where 2 aliasing pointers are assumed to
+      // noalias.
+      if (auto *RP = getArgumentAliasingToReturnedPointer(
+              cast<CallBase>(V), /*MustPreserveOffset=*/false,
+              MustPreserveProvenance)) {
+        V = RP;
+        continue;
+      }
+      return V;
+    }
+    case Value::ConstantExprVal: {
+      auto *CE = cast<ConstantExpr>(V);
+      unsigned Opc = CE->getOpcode();
+      if (Opc == Instruction::GetElementPtr || Opc == Instruction::BitCast ||
+          Opc == Instruction::AddrSpaceCast) {
+        const Value *NewV = CE->getOperand(0);
+        if (!NewV->getType()->isPointerTy())
+          return V;
+        V = NewV;
+        break;
+      }
+      return V;
+    }
+    case Value::GlobalAliasVal: {
+      auto *GA = cast<GlobalAlias>(V);
       if (GA->isInterposable())
         return V;
       V = GA->getAliasee();
-    } else {
-      if (auto *PHI = dyn_cast<PHINode>(V)) {
-        // Look through single-arg phi nodes created by LCSSA.
-        if (PHI->getNumIncomingValues() == 1) {
-          V = PHI->getIncomingValue(0);
-          continue;
-        }
-      } else if (auto *Call = dyn_cast<CallBase>(V)) {
-        // CaptureTracking can know about special capturing properties of some
-        // intrinsics like launder.invariant.group, that can't be expressed with
-        // the attributes, but have properties like returning aliasing pointer.
-        // Because some analysis may assume that nocaptured pointer is not
-        // returned from some special intrinsic (because function would have to
-        // be marked with returns attribute), it is crucial to use this function
-        // because it should be in sync with CaptureTracking. Not using it may
-        // cause weird miscompilations where 2 aliasing pointers are assumed to
-        // noalias.
-        if (auto *RP = getArgumentAliasingToReturnedPointer(
-                Call, /*MustPreserveOffset=*/false, MustPreserveProvenance)) {
-          V = RP;
-          continue;
-        }
-      }
-
+      break;
+    }
+    default:
       return V;
     }
     assert(V->getType()->isPointerTy() && "Unexpected operand type!");
