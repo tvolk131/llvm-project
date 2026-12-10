@@ -1195,25 +1195,34 @@ MachineInstr::readsWritesVirtualRegister(Register Reg,
 int MachineInstr::findRegisterDefOperandIdx(Register Reg,
                                             const TargetRegisterInfo *TRI,
                                             bool isDead, bool Overlap) const {
-  bool isPhys = Reg.isPhysical();
+  if (!Reg.isPhysical()) {
+    for (unsigned i = 0, e = getNumOperands(); i != e; ++i) {
+      const MachineOperand &MO = getOperand(i);
+      if (MO.isReg() && MO.isDef() && MO.getReg() == Reg &&
+          (!isDead || MO.isDead()))
+        return i;
+    }
+    return -1;
+  }
+
   for (unsigned i = 0, e = getNumOperands(); i != e; ++i) {
     const MachineOperand &MO = getOperand(i);
-    // Accept regmask operands when Overlap is set.
-    // Ignore them when looking for a specific def operand (Overlap == false).
-    if (isPhys && Overlap && MO.isRegMask() && MO.clobbersPhysReg(Reg))
+    if (MO.isReg()) {
+      if (!MO.isDef() || (isDead && !MO.isDead()))
+        continue;
+      Register MOReg = MO.getReg();
+      if (MOReg == Reg)
+        return i;
+      if (TRI && MOReg.isPhysical()) {
+        if (Overlap ? TRI->regsOverlap(MOReg, Reg)
+                    : TRI->isSubRegister(MOReg, Reg))
+          return i;
+      }
+    } else if (Overlap && MO.isRegMask() && MO.clobbersPhysReg(Reg)) {
+      // Accept regmask operands when Overlap is set.
+      // Ignore them when looking for a specific def operand (Overlap == false).
       return i;
-    if (!MO.isReg() || !MO.isDef())
-      continue;
-    Register MOReg = MO.getReg();
-    bool Found = (MOReg == Reg);
-    if (!Found && TRI && isPhys && MOReg.isPhysical()) {
-      if (Overlap)
-        Found = TRI->regsOverlap(MOReg, Reg);
-      else
-        Found = TRI->isSubRegister(MOReg, Reg);
     }
-    if (Found && (!isDead || MO.isDead()))
-      return i;
   }
   return -1;
 }
