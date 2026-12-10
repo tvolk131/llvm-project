@@ -2776,7 +2776,9 @@ static bool markAliveBlocks(Function &F, SmallVectorImpl<bool> &Reachable,
     // significant performance overhead.
     if (FoldInstsToUnreachable) {
       for (Instruction &I : *BB) {
-        if (auto *CI = dyn_cast<CallInst>(&I)) {
+        unsigned Opc = I.getOpcode();
+        if (Opc == Instruction::Call) {
+          auto *CI = cast<CallInst>(&I);
           Value *Callee = CI->getCalledOperand();
           // Handle intrinsic calls.
           if (Function *F = dyn_cast<Function>(Callee)) {
@@ -2829,7 +2831,8 @@ static bool markAliveBlocks(Function &F, SmallVectorImpl<bool> &Reachable,
             Changed = true;
             break;
           }
-        } else if (auto *SI = dyn_cast<StoreInst>(&I)) {
+        } else if (Opc == Instruction::Store) {
+          auto *SI = cast<StoreInst>(&I);
           // Store to undef and store to null are undefined and used to signal
           // that they should be changed to unreachable by passes that can't
           // modify the CFG.
@@ -2852,7 +2855,9 @@ static bool markAliveBlocks(Function &F, SmallVectorImpl<bool> &Reachable,
       }
 
       Instruction *Terminator = BB->getTerminator();
-      if (auto *II = dyn_cast<InvokeInst>(Terminator)) {
+      switch (Terminator->getOpcode()) {
+      case Instruction::Invoke: {
+        auto *II = cast<InvokeInst>(Terminator);
         // Turn invokes that call 'nounwind' functions into ordinary calls.
         Value *Callee = II->getCalledOperand();
         if ((isa<ConstantPointerNull>(Callee) &&
@@ -2899,7 +2904,10 @@ static bool markAliveBlocks(Function &F, SmallVectorImpl<bool> &Reachable,
             Changed = true;
           }
         }
-      } else if (auto *CatchSwitch = dyn_cast<CatchSwitchInst>(Terminator)) {
+        break;
+      }
+      case Instruction::CatchSwitch: {
+        auto *CatchSwitch = cast<CatchSwitchInst>(Terminator);
         // Remove catchpads which cannot be reached.
         struct CatchPadDenseMapInfo {
           static unsigned getHashValue(CatchPadInst *CatchPad) {
@@ -2942,9 +2950,22 @@ static bool markAliveBlocks(Function &F, SmallVectorImpl<bool> &Reachable,
               Updates.push_back({DominatorTree::Delete, BB, I.first});
           DTU->applyUpdates(Updates);
         }
+        break;
       }
-
-      Changed |= ConstantFoldTerminator(BB, true, nullptr, DTU);
+      case Instruction::CondBr: {
+        auto *BI = cast<CondBrInst>(Terminator);
+        if (BI->getSuccessor(0) == BI->getSuccessor(1) ||
+            isa<ConstantInt>(BI->getCondition()))
+          Changed |= ConstantFoldTerminator(BB, true, nullptr, DTU);
+        break;
+      }
+      case Instruction::Switch:
+      case Instruction::IndirectBr:
+        Changed |= ConstantFoldTerminator(BB, true, nullptr, DTU);
+        break;
+      default:
+        break;
+      }
     }
     for (BasicBlock *Successor : successors(BB)) {
       if (!Reachable[Successor->getNumber()]) {
