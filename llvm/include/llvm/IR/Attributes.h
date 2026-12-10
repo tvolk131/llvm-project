@@ -428,12 +428,22 @@ public:
 class AttributeListImplBase {
 protected:
   AttributeBitSet AvailableFunctionAttrs;
+  AttributeBitSet AvailableSomewhereAttrs;
+  MemoryEffects CachedMemoryEffects = MemoryEffects::unknown();
 
 public:
   /// Return true if the function has an enum attribute of the given kind.
   bool hasFnAttribute(Attribute::AttrKind Kind) const {
     return AvailableFunctionAttrs.hasAttribute(Kind);
   }
+
+  /// Return true if any index has an enum attribute of the given kind.
+  bool hasAttrSomewhere(Attribute::AttrKind Kind) const {
+    return AvailableSomewhereAttrs.hasAttribute(Kind);
+  }
+
+  /// Return cached memory effects of the function.
+  MemoryEffects getMemoryEffects() const { return CachedMemoryEffects; }
 };
 
 //===----------------------------------------------------------------------===//
@@ -962,8 +972,15 @@ public:
   LLVM_ABI AttributeSet getFnAttrs() const;
 
   /// Return true if the attribute exists at the given index.
-  LLVM_ABI bool hasAttributeAtIndex(unsigned Index,
-                                    Attribute::AttrKind Kind) const;
+  bool hasAttributeAtIndex(unsigned Index, Attribute::AttrKind Kind) const {
+    if (!pImpl)
+      return false;
+    if (Index == FunctionIndex)
+      return pImpl->hasFnAttribute(Kind);
+    if (!pImpl->hasAttrSomewhere(Kind))
+      return false;
+    return getAttributes(Index).hasAttribute(Kind);
+  }
 
   /// Return true if the attribute exists at the given index.
   LLVM_ABI bool hasAttributeAtIndex(unsigned Index, StringRef Kind) const;
@@ -1114,7 +1131,9 @@ public:
   LLVM_ABI AllocFnKind getAllocKind() const;
 
   /// Returns memory effects of the function.
-  LLVM_ABI MemoryEffects getMemoryEffects() const;
+  MemoryEffects getMemoryEffects() const {
+    return pImpl ? pImpl->getMemoryEffects() : MemoryEffects::unknown();
+  }
 
   /// Return the attributes at the index as a string.
   LLVM_ABI std::string getAsString(unsigned Index,

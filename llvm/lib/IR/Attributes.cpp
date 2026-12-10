@@ -1528,13 +1528,19 @@ AttributeListImpl::AttributeListImpl(ArrayRef<AttributeSet> Sets)
   // There's memory after the node where we can store the entries in.
   llvm::copy(Sets, getTrailingObjects());
 
-  // Initialize AvailableFunctionAttrs and AvailableSomewhereAttrs
-  // summary bitsets.
-  for (const auto &I : Sets[attrIdxToArrayIdx(AttributeList::FunctionIndex)])
-    if (!I.isStringAttribute())
-      AvailableFunctionAttrs.addAttribute(I.getKindAsEnum());
+  // Initialize AvailableFunctionAttrs, CachedMemoryEffects, and
+  // AvailableSomewhereAttrs summary fields.
+  for (const auto &I : Sets[attrIdxToArrayIdx(AttributeList::FunctionIndex)]) {
+    if (!I.isStringAttribute()) {
+      Attribute::AttrKind Kind = I.getKindAsEnum();
+      AvailableFunctionAttrs.addAttribute(Kind);
+      if (Kind == Attribute::Memory)
+        CachedMemoryEffects = I.getMemoryEffects();
+    }
+  }
 
-  for (const auto &Set : Sets)
+  AvailableSomewhereAttrs = AvailableFunctionAttrs;
+  for (const auto &Set : Sets.drop_front())
     for (const auto &I : Set)
       if (!I.isStringAttribute())
         AvailableSomewhereAttrs.addAttribute(I.getKindAsEnum());
@@ -1972,11 +1978,6 @@ AttributeSet AttributeList::getFnAttrs() const {
   return getAttributes(FunctionIndex);
 }
 
-bool AttributeList::hasAttributeAtIndex(unsigned Index,
-                                        Attribute::AttrKind Kind) const {
-  return getAttributes(Index).hasAttribute(Kind);
-}
-
 bool AttributeList::hasAttributeAtIndex(unsigned Index, StringRef Kind) const {
   return getAttributes(Index).hasAttribute(Kind);
 }
@@ -2092,10 +2093,6 @@ UWTableKind AttributeList::getUWTableKind() const {
 
 AllocFnKind AttributeList::getAllocKind() const {
   return getFnAttrs().getAllocKind();
-}
-
-MemoryEffects AttributeList::getMemoryEffects() const {
-  return getFnAttrs().getMemoryEffects();
 }
 
 std::string AttributeList::getAsString(unsigned Index, bool InAttrGrp) const {
