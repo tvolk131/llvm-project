@@ -21,6 +21,7 @@
 #include "llvm/ADT/APSInt.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/IntervalMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetVector.h"
@@ -1791,6 +1792,31 @@ bool DAGCombiner::recursivelyDeleteUnusedNodes(SDNode *N) {
   if (!N->use_empty())
     return false;
 
+  // Fast path for 0-operand and single-operand chains without building a
+  // SmallSetVector.
+  for (;;) {
+    unsigned NumOps = N->getNumOperands();
+    if (NumOps == 0) {
+      removeFromWorklist(N);
+      DAG.DeleteNode(N);
+      return true;
+    }
+    if (NumOps == 1) {
+      SDNode *Op = N->getOperand(0).getNode();
+      removeFromWorklist(N);
+      DAG.DeleteNode(N);
+      if (!Op)
+        return true;
+      if (!Op->use_empty()) {
+        AddToWorklist(Op);
+        return true;
+      }
+      N = Op;
+      continue;
+    }
+    break;
+  }
+
   SmallSetVector<SDNode *, 16> Nodes;
   Nodes.insert(N);
   do {
@@ -2276,9 +2302,9 @@ SDValue DAGCombiner::visitTokenFactor(SDNode *N) {
   if (N->hasOneUse() && N->user_begin()->getOpcode() == ISD::TokenFactor)
     AddToWorklist(*(N->user_begin()));
 
-  SmallVector<SDNode *, 8> TFs;     // List of token factors to visit.
-  SmallVector<SDValue, 8> Ops;      // Ops for replacing token factor.
-  SmallPtrSet<SDNode*, 16> SeenOps;
+  SmallVector<SDNode *, 16> TFs;    // List of token factors to visit.
+  SmallVector<SDValue, 16> Ops;     // Ops for replacing token factor.
+  SmallDenseSet<SDNode *, 32> SeenOps;
   bool Changed = false;             // If we should replace this token factor.
 
   // Start out with this token factor.
@@ -2339,81 +2365,93 @@ SDValue DAGCombiner::visitTokenFactor(SDNode *N) {
   // another operand. In general we must climb to the EntryNode, but we can exit
   // early if we find all remaining work is associated with just one operand as
   // no further pruning is possible.
-
-  // List of nodes to search through and original Ops from which they originate.
-  SmallVector<std::pair<SDNode *, unsigned>, 8> Worklist;
-  SmallVector<unsigned, 8> OpWorkCount; // Count of work for each Op.
-  SmallPtrSet<SDNode *, 16> SeenChains;
+  SmallDenseSet<SDNode *, 64> SeenChains;
   bool DidPruneOps = false;
 
-  unsigned NumLeftToConsider = 0;
-  for (const SDValue &Op : Ops) {
-    Worklist.push_back(std::make_pair(Op.getNode(), NumLeftToConsider++));
-    OpWorkCount.push_back(1);
-  }
+  if (Ops.size() > 1) {
+    // List of nodes to search through and original Ops from which they
+    // originate.
+    SmallVector<std::pair<SDNode *, unsigned>, 64> Worklist;
+    SmallVector<unsigned, 32> OpWorkCount; // Count of work for each Op.
+    SDNode *EntryNode = DAG.getEntryNode().getNode();
+    bool SeenEntry = false;
 
-  auto AddToWorklist = [&](unsigned CurIdx, SDNode *Op, unsigned OpNumber) {
-    // If this is an Op, we can remove the op from the list. Remark any
-    // search associated with it as from the current OpNumber.
-    if (SeenOps.contains(Op)) {
-      Changed = true;
-      DidPruneOps = true;
-      unsigned OrigOpNumber = 0;
-      while (OrigOpNumber < Ops.size() && Ops[OrigOpNumber].getNode() != Op)
-        OrigOpNumber++;
-      assert((OrigOpNumber != Ops.size()) &&
-             "expected to find TokenFactor Operand");
-      // Re-mark worklist from OrigOpNumber to OpNumber
-      for (unsigned i = CurIdx + 1; i < Worklist.size(); ++i) {
-        if (Worklist[i].second == OrigOpNumber) {
-          Worklist[i].second = OpNumber;
-        }
+    unsigned NumLeftToConsider = 0;
+    Worklist.reserve(Ops.size());
+    OpWorkCount.assign(Ops.size(), 1);
+    for (const SDValue &Op : Ops)
+      Worklist.push_back(std::make_pair(Op.getNode(), NumLeftToConsider++));
+
+    auto AddToWorklist = [&](unsigned CurIdx, SDNode *Op, unsigned OpNumber) {
+      if (Op == EntryNode) {
+        if (SeenEntry)
+          return;
+        SeenEntry = true;
+        OpWorkCount[OpNumber]++;
+        Worklist.push_back(std::make_pair(Op, OpNumber));
+        return;
       }
-      OpWorkCount[OpNumber] += OpWorkCount[OrigOpNumber];
-      OpWorkCount[OrigOpNumber] = 0;
-      NumLeftToConsider--;
-    }
-    // Add if it's a new chain
-    if (SeenChains.insert(Op).second) {
-      OpWorkCount[OpNumber]++;
-      Worklist.push_back(std::make_pair(Op, OpNumber));
-    }
-  };
+      // If this is an Op, we can remove the op from the list. Remark any
+      // search associated with it as from the current OpNumber.
+      if (SeenOps.contains(Op)) {
+        Changed = true;
+        DidPruneOps = true;
+        unsigned OrigOpNumber = 0;
+        while (OrigOpNumber < Ops.size() && Ops[OrigOpNumber].getNode() != Op)
+          OrigOpNumber++;
+        assert((OrigOpNumber != Ops.size()) &&
+               "expected to find TokenFactor Operand");
+        // Re-mark worklist from OrigOpNumber to OpNumber
+        for (unsigned i = CurIdx + 1; i < Worklist.size(); ++i) {
+          if (Worklist[i].second == OrigOpNumber) {
+            Worklist[i].second = OpNumber;
+          }
+        }
+        OpWorkCount[OpNumber] += OpWorkCount[OrigOpNumber];
+        OpWorkCount[OrigOpNumber] = 0;
+        NumLeftToConsider--;
+      }
+      // Add if it's a new chain
+      if (SeenChains.insert(Op).second) {
+        OpWorkCount[OpNumber]++;
+        Worklist.push_back(std::make_pair(Op, OpNumber));
+      }
+    };
 
-  for (unsigned i = 0; i < Worklist.size() && i < 1024; ++i) {
-    // We need at least be consider at least 2 Ops to prune.
-    if (NumLeftToConsider <= 1)
-      break;
-    auto CurNode = Worklist[i].first;
-    auto CurOpNumber = Worklist[i].second;
-    assert((OpWorkCount[CurOpNumber] > 0) &&
-           "Node should not appear in worklist");
-    switch (CurNode->getOpcode()) {
-    case ISD::EntryToken:
-      // Hitting EntryToken is the only way for the search to terminate without
-      // hitting
-      // another operand's search. Prevent us from marking this operand
-      // considered.
-      NumLeftToConsider++;
-      break;
-    case ISD::TokenFactor:
-      for (const SDValue &Op : CurNode->op_values())
-        AddToWorklist(i, Op.getNode(), CurOpNumber);
-      break;
-    case ISD::LIFETIME_START:
-    case ISD::LIFETIME_END:
-    case ISD::CopyFromReg:
-    case ISD::CopyToReg:
-      AddToWorklist(i, CurNode->getOperand(0).getNode(), CurOpNumber);
-      break;
-    default:
-      if (auto *MemNode = dyn_cast<MemSDNode>(CurNode))
-        AddToWorklist(i, MemNode->getChain().getNode(), CurOpNumber);
-      break;
+    for (unsigned i = 0; i < Worklist.size() && i < 1024; ++i) {
+      // We need at least be consider at least 2 Ops to prune.
+      if (NumLeftToConsider <= 1)
+        break;
+      auto CurNode = Worklist[i].first;
+      auto CurOpNumber = Worklist[i].second;
+      assert((OpWorkCount[CurOpNumber] > 0) &&
+             "Node should not appear in worklist");
+      switch (CurNode->getOpcode()) {
+      case ISD::EntryToken:
+        // Hitting EntryToken is the only way for the search to terminate
+        // without hitting another operand's search. Prevent us from marking
+        // this operand considered.
+        NumLeftToConsider++;
+        break;
+      case ISD::TokenFactor:
+        for (const SDValue &Op : CurNode->op_values())
+          AddToWorklist(i, Op.getNode(), CurOpNumber);
+        break;
+      case ISD::LIFETIME_START:
+      case ISD::LIFETIME_END:
+      case ISD::CopyFromReg:
+      case ISD::CopyToReg:
+        AddToWorklist(i, CurNode->getOperand(0).getNode(), CurOpNumber);
+        break;
+      default:
+        if (auto *MemNode = dyn_cast<MemSDNode>(CurNode))
+          AddToWorklist(i, MemNode->getChain().getNode(), CurOpNumber);
+        break;
+      }
+      OpWorkCount[CurOpNumber]--;
+      if (OpWorkCount[CurOpNumber] == 0)
+        NumLeftToConsider--;
     }
-    OpWorkCount[CurOpNumber]--;
-    if (OpWorkCount[CurOpNumber] == 0)
-      NumLeftToConsider--;
   }
 
   // If we've changed things around then replace token factor.
