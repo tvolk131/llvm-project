@@ -31765,13 +31765,18 @@ bool SLPVectorizerPass::runImpl(Function &F, ScalarEvolution *SE_,
   // vectorized as the separate trees after the other seeds of these loops, not
   // to preempt their wider trees. These trees may save the new roots. Many
   // trees gather the same values, so each root is tried once.
+  const bool HasLoops = !LI->empty();
   SmallDenseMap<const Loop *, unsigned> PendingLoopBlocks;
-  for (BasicBlock *BB : make_filter_range(POT, IsVisitable))
-    for (const Loop *L = LI->getLoopFor(BB); L; L = L->getParentLoop())
-      ++PendingLoopBlocks[L];
+  if (HasLoops) {
+    for (BasicBlock *BB : make_filter_range(POT, IsVisitable))
+      for (const Loop *L = LI->getLoopFor(BB); L; L = L->getParentLoop())
+        ++PendingLoopBlocks[L];
+  }
   SmallVector<std::pair<const Loop *, SmallVector<Value *>>> SiblingLoopRoots;
   SmallDenseSet<size_t> SavedSiblingLoopRoots;
   auto VectorizeSiblingLoopRoots = [&]() {
+    if (!HasLoops)
+      return;
     while (true) {
       for (auto &Root : R.takeSiblingLoopRoots())
         if (SavedSiblingLoopRoots.insert(hash_value(ArrayRef(Root.second)))
@@ -31821,9 +31826,11 @@ bool SLPVectorizerPass::runImpl(Function &F, ScalarEvolution *SE_,
                         << " underlying objects.\n");
       Changed |= vectorizeGEPIndices(BB, R);
     }
-    for (const Loop *L = LI->getLoopFor(BB); L; L = L->getParentLoop())
-      --PendingLoopBlocks[L];
-    VectorizeSiblingLoopRoots();
+    if (HasLoops) {
+      for (const Loop *L = LI->getLoopFor(BB); L; L = L->getParentLoop())
+        --PendingLoopBlocks[L];
+      VectorizeSiblingLoopRoots();
+    }
   };
 
   // Vectorized on their own, the FMA candidates lose the fusion with their fmul
@@ -31831,6 +31838,8 @@ bool SLPVectorizerPass::runImpl(Function &F, ScalarEvolution *SE_,
   // of the blocks processed later, e.g. the store chains of a loop body,
   // processed after the latch PHIs reaching the same instructions.
   auto VectorizeFMACandidates = [&]() {
+    if (FMACandidates.empty())
+      return;
     R.clearReductionData();
     SmallSetVector<Instruction *, 8> Empty;
     for (Instruction *I : make_filter_range(
@@ -31845,42 +31854,52 @@ bool SLPVectorizerPass::runImpl(Function &F, ScalarEvolution *SE_,
   // its values. The producer region of such a loop, with its own FMA
   // candidates, is visited before its consumer region, so these trees see the
   // vectorized values of the producer loop.
-  SmallVector<SiblingLoopRegions> AllSiblingLoopRegions =
-      collectSiblingLoopRegions(*LI, *SE);
-  SmallPtrSet<BasicBlock *, 16> VisitedBlocks;
-  auto VisitBlock = [&](auto &Self, BasicBlock *BB) -> void {
-    if (!IsVisitable(BB) || !VisitedBlocks.insert(BB).second)
-      return;
-    for (SiblingLoopRegions &Regions : AllSiblingLoopRegions) {
-      if (Regions.Producer.empty() || !Regions.Consumer.test(BB->getNumber()))
-        continue;
-      // The producer region is visited once.
-      SmallBitVector Producer = std::exchange(Regions.Producer, {});
-      SmallSetVector<Instruction *, 8> OtherFMACandidates =
-          std::exchange(FMACandidates, {});
-      for (BasicBlock *ProducerBB : POT)
-        if (Producer.test(ProducerBB->getNumber()))
-          Self(Self, ProducerBB);
-      VectorizeFMACandidates();
-      FMACandidates = std::move(OtherFMACandidates);
-    }
-    VectorizeBlock(BB);
-  };
-  // Scan the blocks in the function in post order.
-  for (BasicBlock *BB : POT)
-    VisitBlock(VisitBlock, BB);
+  SmallVector<SiblingLoopRegions> AllSiblingLoopRegions;
+  if (HasLoops)
+    AllSiblingLoopRegions = collectSiblingLoopRegions(*LI, *SE);
+  if (AllSiblingLoopRegions.empty()) {
+    for (BasicBlock *BB : POT)
+      if (IsVisitable(BB))
+        VectorizeBlock(BB);
+  } else {
+    SmallPtrSet<BasicBlock *, 16> VisitedBlocks;
+    auto VisitBlock = [&](auto &Self, BasicBlock *BB) -> void {
+      if (!IsVisitable(BB) || !VisitedBlocks.insert(BB).second)
+        return;
+      for (SiblingLoopRegions &Regions : AllSiblingLoopRegions) {
+        if (Regions.Producer.empty() || !Regions.Consumer.test(BB->getNumber()))
+          continue;
+        // The producer region is visited once.
+        SmallBitVector Producer = std::exchange(Regions.Producer, {});
+        SmallSetVector<Instruction *, 8> OtherFMACandidates =
+            std::exchange(FMACandidates, {});
+        for (BasicBlock *ProducerBB : POT)
+          if (Producer.test(ProducerBB->getNumber()))
+            Self(Self, ProducerBB);
+        VectorizeFMACandidates();
+        FMACandidates = std::move(OtherFMACandidates);
+      }
+      VectorizeBlock(BB);
+    };
+    // Scan the blocks in the function in post order.
+    for (BasicBlock *BB : POT)
+      VisitBlock(VisitBlock, BB);
+  }
   VectorizeFMACandidates();
 
   // Instructions with the single user require just one extract per lane, so
   // they are used as the seeds for the very last attempt, after all the other
   // roots in the function are exhausted.
   if (Opts->slp_vectorize_once_used) {
-    auto OnceUsedPOT = post_order(&F.getEntryBlock());
-    for (auto *BB : make_filter_range(OnceUsedPOT, [&](auto *BB) {
-           return !BB->isEHPad() &&
-                  !isa<UnreachableInst>(BB->getTerminator()) &&
-                  !R.isScalarFallbackBlock(BB);
-         })) {
+    SmallVector<BasicBlock *> RecomputedPOT;
+    ArrayRef<BasicBlock *> OnceUsedPOT = POT;
+    if (R.isCFGChanged()) {
+      RecomputedPOT = to_vector(post_order(&F.getEntryBlock()));
+      OnceUsedPOT = RecomputedPOT;
+    }
+    for (BasicBlock *BB : OnceUsedPOT) {
+      if (!IsVisitable(BB) || R.isScalarFallbackBlock(BB))
+        continue;
       R.clearReductionData();
       Changed |= vectorizeOnceUsedSeeds(BB, R);
       VectorizeSiblingLoopRoots();
