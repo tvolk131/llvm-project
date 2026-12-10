@@ -1022,20 +1022,78 @@ static void AddNodeIDNode(FoldingSetNodeID &ID, const SDNodeKey &Key) {
 }
 #endif
 
-static bool keyMatches(const SDNodeKey &Key, const SDNode &N) {
-  if (N.getOpcode() != Key.Opcode || N.getVTList().VTs != Key.VTs)
+static bool mayHaveCustomNodeID(const SDNode &N, unsigned Opc) {
+  if (SDNode::isMachineOpcode(Opc))
     return false;
-  if (!llvm::equal(N.ops(), Key.Ops))
+  if (isa<AtomicSDNode>(&N) || isa<MemIntrinsicSDNode>(&N))
+    return true;
+  switch (Opc) {
+  default:
     return false;
-  // Build only what AddNodeIDCustom would have added, which is nothing for
-  // most opcodes, rather than the whole profile.
+  case ISD::TargetExternalSymbol:
+  case ISD::ExternalSymbol:
+  case ISD::MCSymbol:
+  case ISD::TargetConstant:
+  case ISD::Constant:
+  case ISD::TargetConstantFP:
+  case ISD::ConstantFP:
+  case ISD::TargetGlobalAddress:
+  case ISD::GlobalAddress:
+  case ISD::TargetGlobalTLSAddress:
+  case ISD::GlobalTLSAddress:
+  case ISD::BasicBlock:
+  case ISD::EH_LABEL:
+  case ISD::ANNOTATION_LABEL:
+  case ISD::DEACTIVATION_SYMBOL:
+  case ISD::Register:
+  case ISD::RegisterMask:
+  case ISD::SRCVALUE:
+  case ISD::FrameIndex:
+  case ISD::TargetFrameIndex:
+  case ISD::PSEUDO_PROBE:
+  case ISD::JumpTable:
+  case ISD::TargetJumpTable:
+  case ISD::ConstantPool:
+  case ISD::TargetConstantPool:
+  case ISD::TargetIndex:
+  case ISD::LOAD:
+  case ISD::STORE:
+  case ISD::VP_LOAD:
+  case ISD::VP_LOAD_FF:
+  case ISD::VP_STORE:
+  case ISD::EXPERIMENTAL_VP_STRIDED_LOAD:
+  case ISD::EXPERIMENTAL_VP_STRIDED_STORE:
+  case ISD::VP_GATHER:
+  case ISD::VP_SCATTER:
+  case ISD::MLOAD:
+  case ISD::MSTORE:
+  case ISD::MGATHER:
+  case ISD::MSCATTER:
+  case ISD::GET_FPENV_MEM:
+  case ISD::SET_FPENV_MEM:
+  case ISD::EXPERIMENTAL_VECTOR_HISTOGRAM:
+  case ISD::VECTOR_SHUFFLE:
+  case ISD::ADDRSPACECAST:
+  case ISD::TargetBlockAddress:
+  case ISD::BlockAddress:
+  case ISD::AssertAlign:
+  case ISD::MDNODE_SDNODE:
+    return true;
+  }
+}
+
+static bool keyTailMatches(const SDNodeKey &Key, const SDNode &N) {
+  if (!mayHaveCustomNodeID(N, Key.Opcode))
+    return Key.Tail.getRef().empty();
+  // Build only what AddNodeIDCustom would have added, rather than the whole
+  // profile.
   FoldingSetNodeID Tail;
   AddNodeIDCustom(Tail, &N, N.getOpcode());
   return Tail == Key.Tail;
 }
 
-bool SDNodeKeyInfo::isEqual(const SDNodeKey &Key, const SDNode &N) {
-  bool Result = keyMatches(Key, N);
+bool SDNodeKeyInfo::isEqualSlow(const SDNodeKey &Key, const SDNode &N) {
+  bool Result = keyTailMatches(Key, N);
 
 #ifndef NDEBUG
   FoldingSetNodeID NodeProfile, KeyProfile;

@@ -137,7 +137,19 @@ struct SDNodeKeyInfo {
     return H;
   }
 
-  LLVM_ABI static bool isEqual(const KeyTy &Key, const SDNode &N);
+  LLVM_ABI static bool isEqualSlow(const KeyTy &Key, const SDNode &N);
+
+  static bool isEqual(const KeyTy &Key, const SDNode &N) {
+    if (N.getOpcode() != Key.Opcode || N.getVTList().VTs != Key.VTs ||
+        N.getNumOperands() != Key.Ops.size())
+      return false;
+    for (unsigned I = 0, E = Key.Ops.size(); I != E; ++I)
+      if (N.getOperand(I) != Key.Ops[I])
+        return false;
+    if (SDNode::isMachineOpcode(Key.Opcode) && Key.Tail.getRef().empty())
+      return true;
+    return isEqualSlow(Key, N);
+  }
 };
 
 template <> struct ilist_alloc_traits<SDNode> {
