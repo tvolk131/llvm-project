@@ -68,7 +68,7 @@ char &llvm::LiveRangeShrinkID = LiveRangeShrinkLegacy::ID;
 INITIALIZE_PASS(LiveRangeShrinkLegacy, DEBUG_TYPE, "Live Range Shrink Pass",
                 false, false)
 
-using InstOrderMap = DenseMap<MachineInstr *, unsigned>;
+using InstOrderMap = SmallDenseMap<MachineInstr *, unsigned, 32>;
 
 /// Returns \p New if it's dominated by \p Old, otherwise return \p Old.
 /// \p M maintains a map from instruction to its dominating order that satisfies
@@ -117,6 +117,59 @@ static void BuildInstOrderMap(MachineBasicBlock::iterator Start,
   }
 }
 
+/// Fast pre-scan to check whether \p MBB has at least one instruction that
+/// could possibly be hoisted, avoiding IOM/UseMap construction for blocks
+/// with no candidates.
+static bool hasHoistableCandidate(MachineBasicBlock &MBB,
+                                  MachineBasicBlock::iterator Next,
+                                  const MachineRegisterInfo &MRI) {
+  bool SawStore = false;
+  while (Next != MBB.end()) {
+    MachineInstr &MI = *Next;
+    Next = MBB.SkipPHIsLabelsAndDebug(++Next);
+
+    if (!MI.isSafeToMove(SawStore)) {
+      if (isCodeMotionBarrier(MI))
+        SawStore = false;
+      continue;
+    }
+
+    const MachineOperand *DefMO = nullptr;
+    unsigned NumVRegUses = 0;
+    bool AnyDefInMBB = false;
+    bool Eligible = true;
+    for (const MachineOperand &MO : MI.operands()) {
+      if (!MO.isReg() || MO.isDead() || MO.isDebug())
+        continue;
+      Register Reg = MO.getReg();
+      if (!Reg.isVirtual()) {
+        if (!Reg || MRI.isConstantPhysReg(Reg))
+          continue;
+        Eligible = false;
+        break;
+      }
+      if (MO.isDef()) {
+        if (DefMO) {
+          Eligible = false;
+          break;
+        }
+        DefMO = &MO;
+      } else if (DefMO && MRI.hasOneNonDBGUse(Reg) && MRI.hasOneDef(Reg) &&
+                 MRI.getRegClass(DefMO->getReg()) == MRI.getRegClass(Reg)) {
+        ++NumVRegUses;
+        if (!AnyDefInMBB && MRI.def_instr_begin(Reg)->getParent() == &MBB)
+          AnyDefInMBB = true;
+      } else {
+        Eligible = false;
+        break;
+      }
+    }
+    if (Eligible && DefMO && AnyDefInMBB && NumVRegUses > 1)
+      return true;
+  }
+  return false;
+}
+
 static bool shrinkLiveRanges(MachineFunction &MF) {
   MachineRegisterInfo &MRI = MF.getRegInfo();
   const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
@@ -129,23 +182,24 @@ static bool shrinkLiveRanges(MachineFunction &MF) {
   // register is used last. When moving instructions up, we need to
   // make sure all its defs (including dead def) will not cross its
   // last use when moving up.
-  DenseMap<Register, std::pair<unsigned, MachineInstr *>> UseMap;
+  SmallDenseMap<Register, std::pair<unsigned, MachineInstr *>, 32> UseMap;
 
   for (MachineBasicBlock &MBB : MF) {
     if (MBB.empty())
       continue;
 
     MachineBasicBlock::iterator Next = MBB.begin();
-    if (MBB.isEHPad()) {
+    MachineBasicBlock::iterator FirstNonPHI = MBB.SkipPHIsLabelsAndDebug(Next);
+    if (FirstNonPHI == MBB.end() ||
+        !hasHoistableCandidate(MBB, FirstNonPHI, MRI))
+      continue;
+    if (MBB.isEHPad())
       // Do not track PHIs in IOM when handling EHPads.
       // Otherwise their uses may be hoisted outside a landingpad range.
-      Next = MBB.SkipPHIsLabelsAndDebug(Next);
-      if (Next == MBB.end())
-        continue;
-    }
+      Next = FirstNonPHI;
 
     BuildInstOrderMap(Next, IOM);
-    Next = MBB.SkipPHIsLabelsAndDebug(Next);
+    Next = FirstNonPHI;
     UseMap.clear();
     bool SawStore = false;
 
