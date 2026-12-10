@@ -426,11 +426,14 @@ ValueEnumerator::ValueEnumerator(const Module &M,
     unsigned FnID = F.isDeclaration() ? 0 : getMetadataFunctionID(&F);
 
     // Enumerate metadata attached to this function.
-    MDs.clear();
-    F.getAllMetadata(MDs);
-    for (const auto &I : MDs)
-      EnumerateMetadata(FnID, I.second);
+    if (F.hasMetadata()) {
+      MDs.clear();
+      F.getAllMetadata(MDs);
+      for (const auto &I : MDs)
+        EnumerateMetadata(FnID, I.second);
+    }
 
+    const DILocation *LastDL = nullptr;
     for (const BasicBlock &BB : F)
       for (const Instruction &I : BB) {
         // Local metadata is enumerated during function-incorporation, but
@@ -450,22 +453,24 @@ ValueEnumerator::ValueEnumerator(const Module &M,
             EnumerateMetadata(FnID, MD);
         };
 
-        for (DbgRecord &DR : I.getDbgRecordRange()) {
-          if (DbgLabelRecord *DLR = dyn_cast<DbgLabelRecord>(&DR)) {
-            EnumerateMetadata(FnID, DLR->getLabel());
-            EnumerateMetadata(FnID, &*DLR->getDebugLoc());
-            continue;
-          }
-          // Enumerate non-local location metadata.
-          DbgVariableRecord &DVR = cast<DbgVariableRecord>(DR);
-          EnumerateNonLocalValuesFromMetadata(DVR.getRawLocation());
-          EnumerateMetadata(FnID, DVR.getExpression());
-          EnumerateMetadata(FnID, DVR.getVariable());
-          EnumerateMetadata(FnID, &*DVR.getDebugLoc());
-          if (DVR.isDbgAssign()) {
-            EnumerateNonLocalValuesFromMetadata(DVR.getRawAddress());
-            EnumerateMetadata(FnID, DVR.getAssignID());
-            EnumerateMetadata(FnID, DVR.getAddressExpression());
+        if (I.hasDbgRecords()) {
+          for (DbgRecord &DR : I.getDbgRecordRange()) {
+            if (DbgLabelRecord *DLR = dyn_cast<DbgLabelRecord>(&DR)) {
+              EnumerateMetadata(FnID, DLR->getLabel());
+              EnumerateMetadata(FnID, &*DLR->getDebugLoc());
+              continue;
+            }
+            // Enumerate non-local location metadata.
+            DbgVariableRecord &DVR = cast<DbgVariableRecord>(DR);
+            EnumerateNonLocalValuesFromMetadata(DVR.getRawLocation());
+            EnumerateMetadata(FnID, DVR.getExpression());
+            EnumerateMetadata(FnID, DVR.getVariable());
+            EnumerateMetadata(FnID, &*DVR.getDebugLoc());
+            if (DVR.isDbgAssign()) {
+              EnumerateNonLocalValuesFromMetadata(DVR.getRawAddress());
+              EnumerateMetadata(FnID, DVR.getAssignID());
+              EnumerateMetadata(FnID, DVR.getAddressExpression());
+            }
           }
         }
         for (const Use &Op : I.operands()) {
@@ -477,16 +482,33 @@ ValueEnumerator::ValueEnumerator(const Module &M,
 
           EnumerateNonLocalValuesFromMetadata(MD->getMetadata());
         }
-        if (auto *SVI = dyn_cast<ShuffleVectorInst>(&I))
+        switch (I.getOpcode()) {
+        case Instruction::ShuffleVector: {
+          const auto *SVI = cast<ShuffleVectorInst>(&I);
           EnumerateType(SVI->getShuffleMaskForBitcode()->getType());
-        if (auto *GEP = dyn_cast<GetElementPtrInst>(&I))
-          EnumerateType(GEP->getSourceElementType());
-        if (auto *AI = dyn_cast<AllocaInst>(&I))
-          EnumerateType(AI->getAllocatedType());
-        EnumerateType(I.getType());
-        if (const auto *Call = dyn_cast<CallBase>(&I)) {
+          EnumerateType(I.getType());
+          break;
+        }
+        case Instruction::GetElementPtr:
+          EnumerateType(cast<GetElementPtrInst>(&I)->getSourceElementType());
+          EnumerateType(I.getType());
+          break;
+        case Instruction::Alloca:
+          EnumerateType(cast<AllocaInst>(&I)->getAllocatedType());
+          EnumerateType(I.getType());
+          break;
+        case Instruction::Call:
+        case Instruction::Invoke:
+        case Instruction::CallBr: {
+          EnumerateType(I.getType());
+          const auto *Call = cast<CallBase>(&I);
           EnumerateAttributes(Call->getAttributes());
           EnumerateType(Call->getFunctionType());
+          break;
+        }
+        default:
+          EnumerateType(I.getType());
+          break;
         }
 
         // Enumerate metadata attached with this instruction.
@@ -499,9 +521,11 @@ ValueEnumerator::ValueEnumerator(const Module &M,
 
         // Don't enumerate the location directly -- it has a special record
         // type -- but enumerate its operands.
-        if (DILocation *L = I.getDebugLoc())
+        if (DILocation *L = I.getDebugLoc(); L && L != LastDL) {
+          LastDL = L;
           for (const Metadata *Op : L->operands())
             EnumerateMetadata(FnID, Op);
+        }
       }
   }
   for (const GlobalIFunc &GIF : M.ifuncs()) {
@@ -1163,16 +1187,21 @@ void ValueEnumerator::incorporateFunction(const Function &F) {
   FirstFuncConstantID = Values.size();
 
   // Add all function-level constants to the value table.
+  bool HasMetadataAsValue = false;
   for (const BasicBlock &BB : F) {
     for (const Instruction &I : BB) {
       for (const Use &OI : I.operands()) {
+        if (isa<Instruction>(OI))
+          continue;
         if ((isa<Constant>(OI) && !isa<GlobalValue>(OI)) || isa<InlineAsm>(OI))
           EnumerateValue(OI);
+        else if (isa<MetadataAsValue>(OI))
+          HasMetadataAsValue = true;
       }
-      if (auto *SVI = dyn_cast<ShuffleVectorInst>(&I))
-        EnumerateValue(SVI->getShuffleMaskForBitcode());
-      if (auto *SI = dyn_cast<SwitchInst>(&I)) {
-        for (const auto &Case : SI->cases())
+      if (I.getOpcode() == Instruction::ShuffleVector) {
+        EnumerateValue(cast<ShuffleVectorInst>(&I)->getShuffleMaskForBitcode());
+      } else if (I.getOpcode() == Instruction::Switch) {
+        for (const auto &Case : cast<SwitchInst>(&I)->cases())
           EnumerateValue(Case.getCaseValue());
       }
     }
@@ -1202,8 +1231,7 @@ void ValueEnumerator::incorporateFunction(const Function &F) {
       ArgListMDVector.push_back(ArgList);
       for (ValueAsMetadata *VMD : ArgList->getArgs()) {
         if (auto *Local = dyn_cast<LocalAsMetadata>(VMD)) {
-          // Enumerate metadata after the instructions they might refer
-          // to.
+          // Enumerate metadata after the instructions they might refer to.
           FnLocalMDVector.push_back(Local);
         }
       }
@@ -1213,19 +1241,23 @@ void ValueEnumerator::incorporateFunction(const Function &F) {
   // Add all of the instructions.
   for (const BasicBlock &BB : F) {
     for (const Instruction &I : BB) {
-      for (const Use &OI : I.operands()) {
-        if (auto *MD = dyn_cast<MetadataAsValue>(&OI))
-          AddFnLocalMetadata(MD->getMetadata());
+      if (HasMetadataAsValue) {
+        for (const Use &OI : I.operands()) {
+          if (auto *MD = dyn_cast<MetadataAsValue>(&OI))
+            AddFnLocalMetadata(MD->getMetadata());
+        }
       }
       /// RemoveDIs: Add non-instruction function-local metadata uses.
-      for (DbgVariableRecord &DVR : filterDbgVars(I.getDbgRecordRange())) {
-        assert(DVR.getRawLocation() &&
-               "DbgVariableRecord location unexpectedly null");
-        AddFnLocalMetadata(DVR.getRawLocation());
-        if (DVR.isDbgAssign()) {
-          assert(DVR.getRawAddress() &&
+      if (I.hasDbgRecords()) {
+        for (DbgVariableRecord &DVR : filterDbgVars(I.getDbgRecordRange())) {
+          assert(DVR.getRawLocation() &&
                  "DbgVariableRecord location unexpectedly null");
-          AddFnLocalMetadata(DVR.getRawAddress());
+          AddFnLocalMetadata(DVR.getRawLocation());
+          if (DVR.isDbgAssign()) {
+            assert(DVR.getRawAddress() &&
+                   "DbgVariableRecord location unexpectedly null");
+            AddFnLocalMetadata(DVR.getRawAddress());
+          }
         }
       }
       if (!I.getType()->isVoidTy())
