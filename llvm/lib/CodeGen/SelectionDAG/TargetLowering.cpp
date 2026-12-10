@@ -1413,58 +1413,56 @@ bool TargetLowering::SimplifyDemandedBits(
   assert(Op.getScalarValueSizeInBits() == BitWidth &&
          "Mask size mismatches value type size!");
 
-  // Don't know anything.
-  Known = KnownBits(BitWidth);
-
-  EVT VT = Op.getValueType();
-  bool IsLE = TLO.DAG.getDataLayout().isLittleEndian();
-  unsigned NumElts = OriginalDemandedElts.getBitWidth();
-  assert((!VT.isFixedLengthVector() || NumElts == VT.getVectorNumElements()) &&
-         "Unexpected vector size");
-
-  APInt DemandedBits = OriginalDemandedBits;
-  APInt DemandedElts = OriginalDemandedElts;
-  SDLoc dl(Op);
-
-  // Undef operand.
-  if (Op.isUndef())
-    return false;
-
-  // We can't simplify target constants.
-  if (Op.getOpcode() == ISD::TargetConstant)
-    return false;
-
-  if (Op.getOpcode() == ISD::Constant) {
+  unsigned Opc = Op.getOpcode();
+  if (Opc == ISD::Constant) {
     // We know all of the bits for a constant!
     Known = KnownBits::makeConstant(Op->getAsAPIntVal());
     return false;
   }
 
-  if (Op.getOpcode() == ISD::ConstantFP) {
+  if (Opc == ISD::ConstantFP) {
     // We know all of the bits for a floating point constant!
     Known = KnownBits::makeConstant(
         cast<ConstantFPSDNode>(Op)->getValueAPF().bitcastToAPInt());
     return false;
   }
 
+  // Don't know anything.
+  if (Known.getBitWidth() == BitWidth)
+    Known.resetAll();
+  else
+    Known = KnownBits(BitWidth);
+
+  EVT VT = Op.getValueType();
+  unsigned NumElts = OriginalDemandedElts.getBitWidth();
+  assert((!VT.isFixedLengthVector() || NumElts == VT.getVectorNumElements()) &&
+         "Unexpected vector size");
+
+  // Undef operand or target constants cannot be simplified.
+  if (Opc == ISD::UNDEF || Opc == ISD::POISON || Opc == ISD::TargetConstant)
+    return false;
+
   // Other users may use these bits.
-  bool HasMultiUse = false;
-  if (!AssumeSingleUse && !Op.getNode()->hasOneUse()) {
+  const bool HasMultiUse = !AssumeSingleUse && !Op.getNode()->hasOneUse();
+  if (HasMultiUse) {
     if (Depth >= SelectionDAG::MaxRecursionDepth) {
       // Limit search depth.
       return false;
     }
-    // Allow multiple uses, just set the DemandedBits/Elts to all bits.
-    DemandedBits = APInt::getAllOnes(BitWidth);
-    DemandedElts = APInt::getAllOnes(NumElts);
-    HasMultiUse = true;
-  } else if (OriginalDemandedBits == 0 || OriginalDemandedElts == 0) {
+  } else if (OriginalDemandedBits.isZero() || OriginalDemandedElts.isZero()) {
     // Not demanding any bits/elts from Op.
     return TLO.CombineTo(Op, TLO.DAG.getUNDEF(VT));
   } else if (Depth >= SelectionDAG::MaxRecursionDepth) {
     // Limit search depth.
     return false;
   }
+
+  APInt DemandedBits =
+      HasMultiUse ? APInt::getAllOnes(BitWidth) : OriginalDemandedBits;
+  APInt DemandedElts =
+      HasMultiUse ? APInt::getAllOnes(NumElts) : OriginalDemandedElts;
+  bool IsLE = TLO.DAG.getDataLayout().isLittleEndian();
+  SDLoc dl(Op);
 
   // Before folding to the LHS, recheck bits excluded from its earlier demand
   // using the full result demand. Mask identifies these excluded bits.
