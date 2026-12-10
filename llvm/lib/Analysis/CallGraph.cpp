@@ -90,22 +90,27 @@ void CallGraph::populateCallGraphNode(CallGraphNode *Node) {
 
   // If this function is not defined in this translation unit, it could call
   // anything.
-  if (F->isDeclaration() && !F->hasFnAttribute(Attribute::NoCallback))
-    Node->addCalledFunction(nullptr, CallsExternalNode.get());
+  if (F->isDeclaration()) {
+    if (!F->hasFnAttribute(Attribute::NoCallback))
+      Node->addCalledFunction(nullptr, CallsExternalNode.get());
+    return;
+  }
 
   // Look for calls by this function.
   for (BasicBlock &BB : *F)
     for (auto &Call : make_isa_range<CallBase>(BB)) {
       const Function *Callee = Call.getCalledFunction();
-      if (!Callee)
+      if (!Callee) {
         Node->addCalledFunction(&Call, CallsExternalNode.get());
-      else
-        Node->addCalledFunction(&Call, getOrInsertFunction(Callee));
+        continue;
+      }
+      Node->addCalledFunction(&Call, getOrInsertFunction(Callee));
 
       // Add reference to callback functions.
-      forEachCallbackFunction(Call, [=](Function *CB) {
-        Node->addCalledFunction(nullptr, getOrInsertFunction(CB));
-      });
+      if (Callee->hasMetadata())
+        forEachCallbackFunction(Call, [=](Function *CB) {
+          Node->addCalledFunction(nullptr, getOrInsertFunction(CB));
+        });
     }
 }
 
