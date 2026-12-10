@@ -897,12 +897,20 @@ static LazyCallGraph::SCC &updateCGAndAnalysisManagerForPass(
   SmallSetVector<Node *, 4> NewCallEdges;
   SmallSetVector<Node *, 4> NewRefEdges;
 
-  // First walk the function and handle all called functions. We do this first
-  // because if there is a single call edge, whether there are ref edges is
-  // irrelevant.
+  // Walk the function once, handling all direct calls immediately and
+  // buffering potential function-referencing constants for the reference pass
+  // below (so direct calls still take precedence over ref edges).
+  SmallVector<Constant *, 16> PendingConstants;
+  auto CanReferenceFunction = [](const Constant *C) {
+    if (const auto *Fn = dyn_cast<Function>(C))
+      return !Fn->isDeclaration();
+    return C->getNumOperands() != 0 && !isa<BlockAddress>(C);
+  };
   for (Instruction &I : instructions(F)) {
+    Function *DirectCallee = nullptr;
     if (auto *CB = dyn_cast<CallBase>(&I)) {
       if (Function *Callee = CB->getCalledFunction()) {
+        DirectCallee = Callee;
         if (Visited.insert(Callee).second && !Callee->isDeclaration()) {
           Node *CalleeN = G.lookup(*Callee);
           assert(CalleeN &&
@@ -930,13 +938,16 @@ static LazyCallGraph::SCC &updateCGAndAnalysisManagerForPass(
           Entry->second = WeakTrackingVH(CB);
       }
     }
+    for (auto *OpC : make_isa_range<Constant>(I.operand_values()))
+      if (OpC != DirectCallee && CanReferenceFunction(OpC))
+        PendingConstants.push_back(OpC);
   }
 
-  // Now walk all references.
-  for (Instruction &I : instructions(F))
-    for (auto *OpC : make_isa_range<Constant>(I.operand_values()))
-      if (Visited.insert(OpC).second)
-        Worklist.push_back(OpC);
+  // Now enqueue non-trivial constant references (after all direct callees are
+  // in Visited).
+  for (Constant *OpC : PendingConstants)
+    if (Visited.insert(OpC).second)
+      Worklist.push_back(OpC);
 
   auto VisitRef = [&](Function &Referee) {
     Node *RefereeN = G.lookup(Referee);
@@ -955,7 +966,8 @@ static LazyCallGraph::SCC &updateCGAndAnalysisManagerForPass(
     else if (E->isCall())
       DemotedCallTargets.insert(RefereeN);
   };
-  LazyCallGraph::visitReferences(Worklist, Visited, VisitRef);
+  if (!Worklist.empty())
+    LazyCallGraph::visitReferences(Worklist, Visited, VisitRef);
 
   // Handle new ref edges.
   for (Node *RefTarget : NewRefEdges) {

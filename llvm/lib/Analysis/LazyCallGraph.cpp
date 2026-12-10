@@ -69,6 +69,12 @@ static void addEdge(SmallVectorImpl<LazyCallGraph::Edge> &Edges,
 
 StringRef LazyCallGraph::Node::getName() const { return F->getName(); }
 
+static bool canReferenceFunction(const Constant *C) {
+  if (const auto *F = dyn_cast<Function>(C))
+    return !F->isDeclaration();
+  return C->getNumOperands() != 0 && !isa<BlockAddress>(C);
+}
+
 LazyCallGraph::EdgeSequence &LazyCallGraph::Node::populateSlow() {
   assert(!Edges && "Must not have already populated the edges for this node!");
 
@@ -109,17 +115,18 @@ LazyCallGraph::EdgeSequence &LazyCallGraph::Node::populateSlow() {
             }
 
       for (auto *C : make_isa_range<Constant>(I.operand_values()))
-        if (Visited.insert(C).second)
+        if (canReferenceFunction(C) && Visited.insert(C).second)
           Worklist.push_back(C);
     }
 
   // We've collected all the constant (and thus potentially function or
   // function containing) operands to all the instructions in the function.
   // Process them (recursively) collecting every function found.
-  visitReferences(Worklist, Visited, [&](Function &F) {
-    addEdge(Edges->Edges, Edges->EdgeIndexMap, G->get(F),
-            LazyCallGraph::Edge::Ref);
-  });
+  if (!Worklist.empty())
+    visitReferences(Worklist, Visited, [&](Function &F) {
+      addEdge(Edges->Edges, Edges->EdgeIndexMap, G->get(F),
+              LazyCallGraph::Edge::Ref);
+    });
 
   // Add implicit reference edges to any defined libcall functions (if we
   // haven't found an explicit edge).
@@ -1992,9 +1999,11 @@ void LazyCallGraph::visitReferences(SmallVectorImpl<Constant *> &Worklist,
     if (isa<BlockAddress>(C))
       continue;
 
-    for (Value *Op : C->operand_values())
-      if (Visited.insert(cast<Constant>(Op)).second)
-        Worklist.push_back(cast<Constant>(Op));
+    for (Value *Op : C->operand_values()) {
+      auto *OpC = cast<Constant>(Op);
+      if (canReferenceFunction(OpC) && Visited.insert(OpC).second)
+        Worklist.push_back(OpC);
+    }
   }
 }
 
