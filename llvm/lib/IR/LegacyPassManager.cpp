@@ -859,11 +859,20 @@ PMTopLevelManager::~PMTopLevelManager() {
 //===----------------------------------------------------------------------===//
 // PMDataManager implementation
 
-/// Augement AvailableAnalysis by adding analysis made available by pass P.
+/// Augment AvailableAnalysis by adding analysis made available by pass P.
 void PMDataManager::recordAvailableAnalysis(Pass *P) {
   AnalysisID PI = P->getPassID();
-
-  AvailableAnalysis[PI] = P;
+  auto [It, Inserted] = AvailableAnalysis.try_emplace(PI, P);
+  if (Inserted) {
+    if (P->getAsImmutablePass() != nullptr)
+      ++NumImmutableAvailable;
+  } else if (It->second != P) {
+    bool OldImm = It->second->getAsImmutablePass() != nullptr;
+    bool NewImm = P->getAsImmutablePass() != nullptr;
+    if (OldImm != NewImm)
+      NumImmutableAvailable += NewImm ? 1 : -1;
+    It->second = P;
+  }
 }
 
 // Return true if P preserves high level analysis used by other
@@ -912,11 +921,17 @@ void PMDataManager::removeNotPreservedAnalysis(Pass *P,
     return;
 
   const AnalysisUsage::VectorType &PreservedSet = AnUsage.getPreservedSet();
-  auto PruneMap = [&](DenseMap<AnalysisID, Pass *> *M) {
-    if (!M || M->empty())
+  auto PruneManager = [&](PMDataManager *DM) {
+    if (!DM || DM->AvailableAnalysis.size() == DM->NumImmutableAvailable)
       return;
-    M->remove_if([&](const auto &Entry) {
-      if (Entry.second->getAsImmutablePass() != nullptr ||
+    if (PreservedSet.empty() && DM->NumImmutableAvailable == 0 &&
+        PassDebugging < Details) {
+      DM->AvailableAnalysis.clear();
+      return;
+    }
+    const bool HasImmutable = DM->NumImmutableAvailable != 0;
+    DM->AvailableAnalysis.remove_if([&](const auto &Entry) {
+      if ((HasImmutable && Entry.second->getAsImmutablePass() != nullptr) ||
           (!PreservedSet.empty() && is_contained(PreservedSet, Entry.first)))
         return false;
       // Remove this analysis
@@ -928,9 +943,12 @@ void PMDataManager::removeNotPreservedAnalysis(Pass *P,
       return true;
     });
   };
-  PruneMap(&AvailableAnalysis);
-  for (DenseMap<AnalysisID, Pass *> *IA : InheritedAnalysis)
-    PruneMap(IA);
+  PruneManager(this);
+  for (PMDataManager *IM : InheritedManagers) {
+    if (!IM)
+      break;
+    PruneManager(IM);
+  }
 }
 
 /// Remove analysis passes that are not used any longer
@@ -965,18 +983,25 @@ void PMDataManager::freeDeadPasses(Pass *P, ArrayRef<Pass *> DeadPasses,
 
 void PMDataManager::freePass(Pass *P, StringRef Msg,
                              enum PassDebuggingString DBG_STR) {
-  dumpPassInfo(P, FREEING_MSG, DBG_STR, Msg);
+  if (LLVM_UNLIKELY(PassDebugging >= Executions))
+    dumpPassInfo(P, FREEING_MSG, DBG_STR, Msg);
 
   {
     // If the pass crashes releasing memory, remember this.
     PassManagerPrettyStackEntry X(P);
-    TimeRegion PassTimer(getPassTimer(P));
+    TimeRegion PassTimer(LLVM_UNLIKELY(TimePassesIsEnabled) ? getPassTimer(P)
+                                                            : nullptr);
 
     P->releaseMemory();
   }
 
   // Remove the pass itself (if it is not already removed).
-  AvailableAnalysis.erase(P->getPassID());
+  auto It = AvailableAnalysis.find(P->getPassID());
+  if (It != AvailableAnalysis.end()) {
+    if (It->second->getAsImmutablePass() != nullptr)
+      --NumImmutableAvailable;
+    AvailableAnalysis.erase(It);
+  }
 }
 
 /// Add pass P into the PassVector. Update
@@ -1365,12 +1390,13 @@ bool FPPassManager::runOnFunction(Function &F) {
   // Collect inherited analysis from Module level pass manager.
   populateInheritedAnalysis(TPM->activeStack);
 
-  unsigned InstrCount, FunctionSize = 0;
-  StringMap<std::pair<unsigned, unsigned>> FunctionToInstrCount;
+  unsigned InstrCount = 0, FunctionSize = 0;
+  std::optional<StringMap<std::pair<unsigned, unsigned>>> FunctionToInstrCount;
   bool EmitICRemark = M.shouldEmitInstrCountChangedRemark();
   // Collect the initial size of the module.
-  if (EmitICRemark) {
-    InstrCount = initSizeRemarkInfo(M, FunctionToInstrCount);
+  if (LLVM_UNLIKELY(EmitICRemark)) {
+    FunctionToInstrCount.emplace();
+    InstrCount = initSizeRemarkInfo(M, *FunctionToInstrCount);
     FunctionSize = F.getInstructionCount();
   }
 
@@ -1387,9 +1413,16 @@ bool FPPassManager::runOnFunction(Function &F) {
     CachedPasses.clear();
     CachedLastUserEpoch = LastUserEpoch;
   }
+  if (CachedPasses.size() < getNumContainedPasses())
+    CachedPasses.resize(getNumContainedPasses());
+
+  const bool DebugExec = PassDebugging >= Executions;
+  const bool DebugDetails = PassDebugging >= Details;
+  const bool TrackChanged = PrintChanged != ChangePrinter::None;
+  const bool TimePasses = TimePassesIsEnabled;
 
   for (unsigned Index = 0; Index < getNumContainedPasses(); ++Index) {
-    if (Index >= CachedPasses.size())
+    if (LLVM_UNLIKELY(Index >= CachedPasses.size()))
       CachedPasses.resize(getNumContainedPasses());
     FunctionPass *FP = getContainedPass(Index);
     bool LocalChanged = false;
@@ -1399,11 +1432,13 @@ bool FPPassManager::runOnFunction(Function &F) {
     llvm::TimeTraceScope PassScope(
         "RunPass", [FP]() { return std::string(FP->getPassName()); });
 
-    dumpPassInfo(FP, EXECUTION_MSG, ON_FUNCTION_MSG, Name);
-    dumpRequiredSet(FP);
+    if (LLVM_UNLIKELY(DebugExec))
+      dumpPassInfo(FP, EXECUTION_MSG, ON_FUNCTION_MSG, Name);
+    if (LLVM_UNLIKELY(DebugDetails))
+      dumpRequiredSet(FP);
 
     const AnalysisUsage *AnUsage = CachedPasses[Index].AnUsage;
-    if (!AnUsage) {
+    if (LLVM_UNLIKELY(!AnUsage)) {
       AnUsage = TPM->findAnalysisUsage(FP);
       CachedPasses[Index].AnUsage = AnUsage;
     }
@@ -1413,8 +1448,9 @@ bool FPPassManager::runOnFunction(Function &F) {
     // required analyses resolve we can skip re-initializing until cleared.
     AnalysisResolver *AR = FP->getResolver();
     assert(AR && "Analysis Resolver is not set");
-    if (!CachedPasses[Index].AllRequiredInitialized ||
-        AR->getGeneration() != CachedPasses[Index].ResolverGeneration) {
+    if (LLVM_UNLIKELY(!CachedPasses[Index].AllRequiredInitialized ||
+                      AR->getGeneration() !=
+                          CachedPasses[Index].ResolverGeneration)) {
       CachedPasses[Index].ResolverGeneration = AR->getGeneration();
       CachedPasses[Index].AllRequiredInitialized =
           initializeAnalysisImpl(FP, *AnUsage);
@@ -1424,10 +1460,10 @@ bool FPPassManager::runOnFunction(Function &F) {
     // the new pass manager) and passes with no registry info (pass managers and
     // unregistered infrastructure passes).
     StringRef PassID;
-    bool ReportChanged = PrintChanged != ChangePrinter::None;
+    bool ReportChanged = TrackChanged;
     bool IsInteresting = false, ShouldCaptureChanged = false;
     bool ShouldPrintChanged = false;
-    if (ReportChanged) {
+    if (LLVM_UNLIKELY(ReportChanged)) {
       const PassInfo *PI = Pass::lookupPassInfo(FP->getPassID());
       if (PI && !PI->isAnalysis()) {
         PassID = PI->getPassArgument();
@@ -1437,7 +1473,7 @@ bool FPPassManager::runOnFunction(Function &F) {
         ReportChanged = false;
       }
     }
-    if (ShouldCaptureChanged) {
+    if (LLVM_UNLIKELY(ShouldCaptureChanged)) {
       BeforeStr.clear();
       AfterStr.clear();
       raw_svector_ostream OS(BeforeStr);
@@ -1447,7 +1483,8 @@ bool FPPassManager::runOnFunction(Function &F) {
 
     {
       PassManagerPrettyStackEntry X(FP, F);
-      TimeRegion PassTimer(getPassTimer(FP));
+      TimeRegion PassTimer(LLVM_UNLIKELY(TimePasses) ? getPassTimer(FP)
+                                                     : nullptr);
 #ifdef EXPENSIVE_CHECKS
       uint64_t RefHash = FP->structuralHash(F);
 #endif
@@ -1461,7 +1498,7 @@ bool FPPassManager::runOnFunction(Function &F) {
       }
 #endif
 
-      if (EmitICRemark) {
+      if (LLVM_UNLIKELY(EmitICRemark)) {
         unsigned NewSize = F.getInstructionCount();
 
         // Update the size of the function, emit a remark, and update the size
@@ -1470,54 +1507,61 @@ bool FPPassManager::runOnFunction(Function &F) {
           int64_t Delta = static_cast<int64_t>(NewSize) -
                           static_cast<int64_t>(FunctionSize);
           emitInstrCountChangedRemark(FP, M, Delta, InstrCount,
-                                      FunctionToInstrCount, &F);
+                                      *FunctionToInstrCount, &F);
           InstrCount = static_cast<int64_t>(InstrCount) + Delta;
           FunctionSize = NewSize;
         }
       }
     }
 
-    if (ShouldCaptureChanged) {
+    if (LLVM_UNLIKELY(ShouldCaptureChanged)) {
       raw_svector_ostream OS(AfterStr);
       ShouldPrintChanged |= FP->printIRUnit(OS, F);
     }
-    if (ReportChanged)
+    if (LLVM_UNLIKELY(ReportChanged))
       reportChangedIR(BeforeStr, AfterStr, FP->getPassName(), PassID, Name,
                       IsInteresting, ShouldPrintChanged);
 
     Changed |= LocalChanged;
-    if (LocalChanged)
+    if (LLVM_UNLIKELY(DebugExec && LocalChanged))
       dumpPassInfo(FP, MODIFICATION_MSG, ON_FUNCTION_MSG, Name);
-    dumpPreservedSet(FP);
-    dumpUsedSet(FP);
+    if (LLVM_UNLIKELY(DebugDetails)) {
+      dumpPreservedSet(FP);
+      dumpUsedSet(FP);
+    }
 
+#ifndef NDEBUG
     verifyPreservedAnalysis(FP);
+#endif
     if (LocalChanged)
       removeNotPreservedAnalysis(FP, *AnUsage);
 
     // Re-check schedule epoch and size after FP->runOnFunction() in case a
     // pass dynamically modified the pass schedule.
-    if (CachedLastUserEpoch != TPM->getLastUserEpoch()) {
+    if (LLVM_UNLIKELY(CachedLastUserEpoch != TPM->getLastUserEpoch())) {
       CachedPasses.clear();
       CachedLastUserEpoch = TPM->getLastUserEpoch();
     }
-    if (Index >= CachedPasses.size())
+    if (LLVM_UNLIKELY(Index >= CachedPasses.size()))
       CachedPasses.resize(getNumContainedPasses());
     CachedPassInfo &Info = CachedPasses[Index];
-    if (!Info.AnUsage)
+    if (LLVM_UNLIKELY(!Info.AnUsage))
       Info.AnUsage = AnUsage;
-    if (!Info.LastUsesComputed) {
+    if (LLVM_UNLIKELY(!Info.LastUsesComputed)) {
       TPM->collectLastUses(Info.LastUses, FP);
+      Info.IsSelfOnlyLastUse =
+          Info.LastUses.size() == 1 && Info.LastUses[0] == FP;
       Info.LastUsesComputed = true;
     }
 
     // Fast path: when FP is its own sole last user, skip inserting FP into
     // AvailableAnalysis only to erase it immediately in freePass().
-    if (Info.LastUses.size() == 1 && Info.LastUses[0] == FP &&
-        PassDebugging < Details) {
-      dumpPassInfo(FP, FREEING_MSG, ON_FUNCTION_MSG, Name);
+    if (Info.IsSelfOnlyLastUse && !DebugDetails) {
+      if (LLVM_UNLIKELY(DebugExec))
+        dumpPassInfo(FP, FREEING_MSG, ON_FUNCTION_MSG, Name);
       PassManagerPrettyStackEntry X(FP);
-      TimeRegion PassTimer(getPassTimer(FP));
+      TimeRegion PassTimer(LLVM_UNLIKELY(TimePasses) ? getPassTimer(FP)
+                                                     : nullptr);
       FP->releaseMemory();
     } else {
       recordAvailableAnalysis(FP);

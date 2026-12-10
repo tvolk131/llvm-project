@@ -338,7 +338,9 @@ public:
   /// Initialize available analysis information.
   void initializeAnalysisInfo() {
     AvailableAnalysis.clear();
+    NumImmutableAvailable = 0;
     llvm::fill(InheritedAnalysis, nullptr);
+    llvm::fill(InheritedManagers, nullptr);
   }
 
   // Return true if P preserves high level analysis used by other
@@ -394,8 +396,14 @@ public:
   // Collect AvailableAnalysis from all the active Pass Managers.
   void populateInheritedAnalysis(PMStack &PMS) {
     unsigned Index = 0;
-    for (PMDataManager *PMDM : PMS)
-      InheritedAnalysis[Index++] = PMDM->getAvailableAnalysis();
+    for (PMDataManager *PMDM : PMS) {
+      InheritedAnalysis[Index] = PMDM->getAvailableAnalysis();
+      InheritedManagers[Index++] = PMDM;
+    }
+    for (; Index < PMT_Last; ++Index) {
+      InheritedAnalysis[Index] = nullptr;
+      InheritedManagers[Index] = nullptr;
+    }
   }
 
   /// Set the initial size of the module if the user has specified that they
@@ -430,6 +438,7 @@ protected:
   // used by current pass manager. At any time there can not be more
   // then PMT_Last active pass managers.
   DenseMap<AnalysisID, Pass *> *InheritedAnalysis[PMT_Last];
+  PMDataManager *InheritedManagers[PMT_Last];
 
   /// isPassDebuggingExecutionsOrMore - Return true if -debug-pass=Executions
   /// or higher is specified.
@@ -456,6 +465,9 @@ private:
   // the required analysis pass is scheduled to run before the pass itself is
   // scheduled to run.
   DenseMap<AnalysisID, Pass*> AvailableAnalysis;
+
+  // Number of ImmutablePass entries currently stored in AvailableAnalysis.
+  unsigned NumImmutableAvailable = 0;
 
   // Collection of higher level analysis used by the pass managed by
   // this manager.
@@ -535,6 +547,7 @@ private:
     uint64_t ResolverGeneration = 0;
     bool LastUsesComputed = false;
     bool AllRequiredInitialized = false;
+    bool IsSelfOnlyLastUse = false;
   };
   SmallVector<CachedPassInfo, 0> CachedPasses;
   uint64_t CachedLastUserEpoch = 0;
