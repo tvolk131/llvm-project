@@ -336,6 +336,9 @@ void ScheduleDAGSDNodes::BuildSchedUnits() {
   Worklist.push_back(DAG->getRoot().getNode());
   DAG->getRoot().getNode()->setSchedulerWorklistVisited(true);
 
+  const bool UnitLatencies = forceUnitLatencies();
+  const bool HasInstrItins = InstrItins && !InstrItins->isEmpty();
+
   SmallVector<SUnit*, 8> CallSUnits;
   while (!Worklist.empty()) {
     SDNode *NI = Worklist.pop_back_val();
@@ -411,7 +414,19 @@ void ScheduleDAGSDNodes::BuildSchedUnits() {
     InitNumRegDefsLeft(NodeSUnit);
 
     // Assign the Latency field of NodeSUnit using target-provided information.
-    computeLatency(NodeSUnit);
+    if (N->getOpcode() == ISD::TokenFactor) {
+      NodeSUnit->Latency = 0;
+    } else if (UnitLatencies) {
+      NodeSUnit->Latency = 1;
+    } else if (!HasInstrItins) {
+      if (N->isMachineOpcode() && TII->isHighLatencyDef(N->getMachineOpcode()))
+        NodeSUnit->Latency =
+            DAG->getSelectionDAGOptions().sched_high_latency_cycles;
+      else
+        NodeSUnit->Latency = 1;
+    } else {
+      computeLatency(NodeSUnit);
+    }
   }
 
   // Find all call operands.
@@ -439,76 +454,83 @@ void ScheduleDAGSDNodes::AddSchedEdges() {
   for (SUnit &SU : SUnits) {
     SDNode *MainNode = SU.getNode();
 
+    const MCInstrDesc *MainMCID = nullptr;
     if (MainNode->isMachineOpcode()) {
-      unsigned Opc = MainNode->getMachineOpcode();
-      const MCInstrDesc &MCID = TII->get(Opc);
-      for (unsigned i = 0; i != MCID.getNumOperands(); ++i) {
-        if (MCID.getOperandConstraint(i, MCOI::TIED_TO) != -1) {
+      MainMCID = &TII->get(MainNode->getMachineOpcode());
+      for (unsigned i = 0; i != MainMCID->getNumOperands(); ++i) {
+        if (MainMCID->getOperandConstraint(i, MCOI::TIED_TO) != -1) {
           SU.isTwoAddress = true;
           break;
         }
       }
-      if (MCID.isCommutable())
+      if (MainMCID->isCommutable())
         SU.isCommutable = true;
     }
 
     // Find all predecessors and successors of the group.
-    for (SDNode *N = SU.getNode(); N; N = N->getGluedNode()) {
-      if (N->isMachineOpcode() &&
-          !TII->get(N->getMachineOpcode()).implicit_defs().empty()) {
-        const MCInstrDesc &MCID = TII->get(N->getMachineOpcode());
+    for (SDNode *N = MainNode; N; N = N->getGluedNode()) {
+      const MCInstrDesc *NMCID =
+          (N == MainNode)
+              ? MainMCID
+              : (N->isMachineOpcode() ? &TII->get(N->getMachineOpcode())
+                                      : nullptr);
+      if (NMCID && !NMCID->implicit_defs().empty()) {
         SU.hasPhysRegClobbers = true;
         // Results beyond the explicit defs are physical register defs, unless
         // the target models variadic results as virtual registers. This must
         // match InstrEmitter::EmitMachineNode.
         bool HasVRegVariadicDefs = !MF.getTarget().usesPhysRegsForValues() &&
-                                   MCID.isVariadic() &&
-                                   MCID.variadicOpsAreDefs();
+                                   NMCID->isVariadic() &&
+                                   NMCID->variadicOpsAreDefs();
         unsigned NumUsed = InstrEmitter::CountResults(N);
         while (NumUsed != 0 && !N->hasAnyUseOfValue(NumUsed - 1))
           --NumUsed;    // Skip over unused values at the end.
-        if (!HasVRegVariadicDefs && NumUsed > MCID.getNumDefs())
+        if (!HasVRegVariadicDefs && NumUsed > NMCID->getNumDefs())
           SU.hasPhysRegDefs = true;
       }
 
+      const bool IsCopyToReg = (N->getOpcode() == ISD::CopyToReg);
       for (unsigned i = 0, e = N->getNumOperands(); i != e; ++i) {
-        SDNode *OpN = N->getOperand(i).getNode();
-        unsigned DefIdx = N->getOperand(i).getResNo();
+        SDValue OpVal = N->getOperand(i);
+        SDNode *OpN = OpVal.getNode();
         if (isPassiveNode(OpN)) continue;   // Not scheduled.
         SUnit *OpSU = &SUnits[OpN->getNodeId()];
         assert(OpSU && "Node has no SUnit!");
         if (OpSU == &SU)
           continue; // In the same group.
 
-        EVT OpVT = N->getOperand(i).getValueType();
+        EVT OpVT = OpVal.getValueType();
         assert(OpVT != MVT::Glue && "Glued nodes should be in same sunit!");
         bool isChain = OpVT == MVT::Other;
 
-        MCRegister PhysReg;
-        int Cost = 1;
-        // Determine if this is a physical register dependency.
-        CheckForPhysRegDependency(OpN, N, i, TRI, TII, PhysReg, Cost);
-        assert((!PhysReg || !isChain) && "Chain dependence via physreg data?");
-        // FIXME: See ScheduleDAGSDNodes::EmitCopyFromReg. For now, scheduler
-        // emits a copy from the physical register to a virtual register unless
-        // it requires a cross class copy (cost < 0). That means we are only
-        // treating "expensive to copy" register dependency as physical register
-        // dependency. This may change in the future though.
-        if (Cost >= 0 && !StressSched)
-          PhysReg = MCRegister();
-
-        // If this is a ctrl dep, latency is 1.
-        unsigned OpLatency = isChain ? 1 : OpSU->Latency;
-        // Special-case TokenFactor chains as zero-latency.
-        if(isChain && OpN->getOpcode() == ISD::TokenFactor)
-          OpLatency = 0;
-
-        SDep Dep = isChain ? SDep(OpSU, SDep::Barrier)
-          : SDep(OpSU, SDep::Data, PhysReg);
-        Dep.setLatency(OpLatency);
-        if (!isChain && !UnitLatencies) {
-          computeOperandLatency(OpN, N, i, Dep);
-          ST.adjustSchedDependency(OpSU, DefIdx, &SU, i, Dep, nullptr);
+        SDep Dep;
+        if (isChain) {
+          Dep = SDep(OpSU, SDep::Barrier);
+          Dep.setLatency(OpN->getOpcode() == ISD::TokenFactor ? 0 : 1);
+        } else {
+          MCRegister PhysReg;
+          if (IsCopyToReg && i == 2) {
+            int Cost = 1;
+            CheckForPhysRegDependency(OpN, N, i, TRI, TII, PhysReg, Cost);
+            if (Cost >= 0 && !StressSched)
+              PhysReg = MCRegister();
+          }
+          Dep = SDep(OpSU, SDep::Data, PhysReg);
+          Dep.setLatency(OpSU->Latency);
+          if (!UnitLatencies) {
+            unsigned DefIdx = OpVal.getResNo();
+            unsigned UseOpIdx = NMCID ? i + NMCID->getNumDefs() : i;
+            std::optional<unsigned> Latency =
+                TII->getOperandLatency(InstrItins, OpN, DefIdx, N, UseOpIdx);
+            if (Latency > 1U && IsCopyToReg && !BB->succ_empty()) {
+              Register Reg = cast<RegisterSDNode>(N->getOperand(1))->getReg();
+              if (Reg.isVirtual())
+                Latency = *Latency - 1;
+            }
+            if (Latency)
+              Dep.setLatency(*Latency);
+            ST.adjustSchedDependency(OpSU, DefIdx, &SU, i, Dep, nullptr);
+          }
         }
 
         if (!SU.addPred(Dep) && !Dep.isCtrl() && OpSU->NumRegDefsLeft > 1) {

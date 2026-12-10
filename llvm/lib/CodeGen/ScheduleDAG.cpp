@@ -98,21 +98,23 @@ LLVM_DUMP_METHOD void SDep::dump(const TargetRegisterInfo *TRI) const {
 }
 
 bool SUnit::addPred(const SDep &D, bool Required) {
+  SUnit *N = D.getSUnit();
   // If this node already has this dependence, don't add a redundant one.
   for (SDep &PredDep : Preds) {
+    if (PredDep.getSUnit() != N)
+      continue;
     // Zero-latency weak edges may be added purely for heuristic ordering. Don't
     // add them if another kind of edge already exists.
-    if (!Required && PredDep.getSUnit() == D.getSUnit())
+    if (!Required)
       return false;
     if (PredDep.overlaps(D)) {
       // Extend the latency if needed. Equivalent to
       // removePred(PredDep) + addPred(D).
       if (PredDep.getLatency() < D.getLatency()) {
-        SUnit *PredSU = PredDep.getSUnit();
         // Find the corresponding successor in N.
         SDep ForwardD = PredDep;
         ForwardD.setSUnit(this);
-        for (SDep &SuccDep : PredSU->Succs) {
+        for (SDep &SuccDep : N->Succs) {
           if (SuccDep == ForwardD) {
             SuccDep.setLatency(D.getLatency());
             break;
@@ -121,7 +123,7 @@ bool SUnit::addPred(const SDep &D, bool Required) {
         PredDep.setLatency(D.getLatency());
         // Changing latency, dirty the involved SUnits.
         this->setDepthDirty();
-        D.getSUnit()->setHeightDirty();
+        N->setHeightDirty();
       }
       return false;
     }
@@ -129,7 +131,6 @@ bool SUnit::addPred(const SDep &D, bool Required) {
   // Now add a corresponding succ to N.
   SDep P = D;
   P.setSUnit(this);
-  SUnit *N = D.getSUnit();
   // Update the bookkeeping.
   if (D.getKind() == SDep::Data) {
     assert(NumPreds < std::numeric_limits<unsigned>::max() &&
