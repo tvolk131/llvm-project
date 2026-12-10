@@ -236,6 +236,7 @@ class SelectionDAG {
   MachineFunctionAnalysisManager *MFAM = nullptr;
   LLVMContext *Context;
   CodeGenOptLevel OptLevel;
+  bool HasDivergence = false;
 
   UniformityInfo *UA = nullptr;
   FunctionLoweringInfo * FLI = nullptr;

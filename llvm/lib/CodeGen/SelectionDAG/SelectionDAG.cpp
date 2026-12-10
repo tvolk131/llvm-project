@@ -1453,6 +1453,7 @@ void SelectionDAG::init(MachineFunction &NewMF,
                         FunctionVarLocs const *VarLocs) {
   MF = &NewMF;
   TLI = getSubtarget().getTargetLowering();
+  HasDivergence = TLI->hasSDNodeDivergence();
   TSI = getSubtarget().getSelectionDAGInfo();
   LibInfo = LibraryInfo;
   Libcalls = LibcallsInfo;
@@ -2396,7 +2397,8 @@ SDValue SelectionDAG::getRegister(Register Reg, EVT VT) {
     return SDValue(E, 0);
 
   auto *N = newSDNode<RegisterSDNode>(Reg, VTs);
-  N->SDNodeBits.IsDivergent = TLI->isSDNodeSourceOfDivergence(N, FLI, UA);
+  if (HasDivergence)
+    N->SDNodeBits.IsDivergent = TLI->isSDNodeSourceOfDivergence(N, FLI, UA);
   CSEMap.insert(N, InsertToken);
   InsertNode(N);
   return SDValue(N, 0);
@@ -13756,6 +13758,8 @@ static bool gluePropagatesDivergence(const SDNode *Node) {
 }
 
 bool SelectionDAG::calculateDivergence(SDNode *N) {
+  if (!HasDivergence)
+    return false;
   if (TLI->isSDNodeAlwaysUniform(N)) {
     assert(!TLI->isSDNodeSourceOfDivergence(N, FLI, UA) &&
            "Conflicting divergence information!");
@@ -13775,6 +13779,8 @@ bool SelectionDAG::calculateDivergence(SDNode *N) {
 }
 
 void SelectionDAG::updateDivergence(SDNode *N) {
+  if (!HasDivergence)
+    return;
   SmallVector<SDNode *, 16> Worklist(1, N);
   do {
     N = Worklist.pop_back_val();
@@ -15496,6 +15502,17 @@ void SelectionDAG::createOperands(SDNode *Node, ArrayRef<SDValue> Vals) {
          "too many operands to fit into SDNode");
   SDUse *Ops = OperandRecycler.allocate(
       ArrayRecycler<SDUse>::Capacity::get(Vals.size()), OperandAllocator);
+
+  if (!HasDivergence) {
+    for (unsigned I = 0; I != Vals.size(); ++I) {
+      Ops[I].setUser(Node);
+      Ops[I].setInitial(Vals[I]);
+    }
+    Node->NumOperands = Vals.size();
+    Node->OperandList = Ops;
+    checkForCycles(Node);
+    return;
+  }
 
   bool IsDivergent = false;
   for (unsigned I = 0; I != Vals.size(); ++I) {
