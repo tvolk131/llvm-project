@@ -1034,7 +1034,28 @@ public:
   /// instruction must be a terminator.
   LLVM_ABI void setSuccessor(unsigned Idx, BasicBlock *BB);
 
-  LLVM_ABI iterator_range<const_succ_iterator> successors() const LLVM_READONLY;
+  LLVM_ABI iterator_range<const_succ_iterator>
+  successorsSlow() const LLVM_READONLY;
+  iterator_range<const_succ_iterator> successors() const {
+    switch (getOpcode()) {
+    case Instruction::UncondBr:
+      return make_range(const_succ_iterator(op_begin()),
+                        const_succ_iterator(op_end()));
+    case Instruction::CondBr:
+      return make_range(const_succ_iterator(std::next(op_begin())),
+                        const_succ_iterator(op_end()));
+    case Instruction::Ret:
+    case Instruction::Unreachable:
+    case Instruction::Resume:
+      return {const_succ_iterator(op_end()), const_succ_iterator(op_end())};
+    case Instruction::Invoke: {
+      const Use *First = op_end() - 3;
+      return {const_succ_iterator(First), const_succ_iterator(First + 2)};
+    }
+    default:
+      return successorsSlow();
+    }
+  }
   iterator_range<succ_iterator> successors() {
     auto Ops = static_cast<const Instruction *>(this)->successors();
     Use *Begin = const_cast<Use *>(Ops.begin().getUse());
