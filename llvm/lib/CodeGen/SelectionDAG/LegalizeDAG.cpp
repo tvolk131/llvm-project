@@ -13,6 +13,7 @@
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/FloatingPointMode.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -90,9 +91,14 @@ class SelectionDAGLegalize {
   const TargetLowering &TLI;
   SelectionDAG &DAG;
 
-  /// The set of nodes which have already been legalized. We hold a
-  /// reference to it in order to update as necessary on node deletion.
-  SmallPtrSetImpl<SDNode *> &LegalizedNodes;
+  /// The set of nodes which have already been legalized. Null when legalizing
+  /// a single node via SelectionDAG::LegalizeOp.
+  SmallDenseSet<SDNode *, 64> *LegalizedNodes = nullptr;
+
+  /// When legalizing a single node (SelectionDAG::LegalizeOp), tracks whether
+  /// that node was replaced without constructing a set.
+  SDNode *SingleNode = nullptr;
+  bool SingleNodeReplaced = false;
 
   /// A set of all the nodes updated during legalization.
   SmallSetVector<SDNode *, 16> *UpdatedNodes;
@@ -105,10 +111,14 @@ class SelectionDAGLegalize {
 
 public:
   SelectionDAGLegalize(SelectionDAG &DAG,
-                       SmallPtrSetImpl<SDNode *> &LegalizedNodes,
-                       SmallSetVector<SDNode *, 16> *UpdatedNodes = nullptr)
+                       SmallDenseSet<SDNode *, 64> *LegalizedNodes,
+                       SmallSetVector<SDNode *, 16> *UpdatedNodes = nullptr,
+                       SDNode *SingleNode = nullptr)
       : TM(DAG.getTarget()), TLI(DAG.getTargetLoweringInfo()), DAG(DAG),
-        LegalizedNodes(LegalizedNodes), UpdatedNodes(UpdatedNodes) {}
+        LegalizedNodes(LegalizedNodes), SingleNode(SingleNode),
+        UpdatedNodes(UpdatedNodes) {}
+
+  bool wasSingleNodeReplaced() const { return SingleNodeReplaced; }
 
   /// Legalizes the given operation.
   void LegalizeOp(SDNode *Node);
@@ -213,7 +223,10 @@ public:
   // Node replacement helpers
 
   void ReplacedNode(SDNode *N) {
-    LegalizedNodes.erase(N);
+    if (LegalizedNodes)
+      LegalizedNodes->erase(N);
+    else if (N == SingleNode)
+      SingleNodeReplaced = true;
     if (UpdatedNodes)
       UpdatedNodes->insert(N);
   }
@@ -6344,16 +6357,16 @@ void SelectionDAGLegalize::PromoteNode(SDNode *Node) {
 void SelectionDAG::Legalize() {
   AssignTopologicalOrder();
 
-  SmallPtrSet<SDNode *, 16> LegalizedNodes;
+  SmallDenseSet<SDNode *, 64> LegalizedNodes;
   // Use a delete listener to remove nodes which were deleted during
-  // legalization from LegalizeNodes. This is needed to handle the situation
+  // legalization from LegalizedNodes. This is needed to handle the situation
   // where a new node is allocated by the object pool to the same address of a
   // previously deleted node.
   DAGNodeDeletedListener DeleteListener(
       *this,
       [&LegalizedNodes](SDNode *N, SDNode *E) { LegalizedNodes.erase(N); });
 
-  SelectionDAGLegalize Legalizer(*this, LegalizedNodes);
+  SelectionDAGLegalize Legalizer(*this, &LegalizedNodes);
 
   // Visit all the nodes. We start in topological order, so that we see
   // nodes with their original operands intact. Legalization can produce
@@ -6383,7 +6396,6 @@ void SelectionDAG::Legalize() {
     }
     if (!AnyLegalized)
       break;
-
   }
 
   // Remove dead nodes now.
@@ -6392,13 +6404,12 @@ void SelectionDAG::Legalize() {
 
 bool SelectionDAG::LegalizeOp(SDNode *N,
                               SmallSetVector<SDNode *, 16> &UpdatedNodes) {
-  SmallPtrSet<SDNode *, 16> LegalizedNodes;
-  SelectionDAGLegalize Legalizer(*this, LegalizedNodes, &UpdatedNodes);
+  SelectionDAGLegalize Legalizer(*this, /*LegalizedNodes=*/nullptr,
+                                 &UpdatedNodes, N);
 
-  // Directly insert the node in question, and legalize it. This will recurse
-  // as needed through operands.
-  LegalizedNodes.insert(N);
+  // Directly legalize the node in question. This will recurse as needed
+  // through operands.
   Legalizer.LegalizeOp(N);
 
-  return LegalizedNodes.count(N);
+  return !Legalizer.wasSingleNodeReplaced();
 }
