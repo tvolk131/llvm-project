@@ -111,6 +111,9 @@ std::pair<MCRegister, MCRegister> getDstSrcMCRegs(const DestSourcePair &DSP) {
 std::optional<DestSourcePair> isCopyInstr(const MachineInstr &MI,
                                           const TargetInstrInfo &TII,
                                           bool UseCopyInstr) {
+  if (MI.isMetaInstruction() || MI.getNumOperands() < 2)
+    return std::nullopt;
+
   if (UseCopyInstr)
     return TII.isCopyInstr(MI);
 
@@ -181,14 +184,12 @@ public:
     // enough. We have to find the COPY defines Reg or registers defined by Reg
     // and invalidate all of them. Similarly, we must invalidate all of the
     // the subregisters used in the source of the COPY.
-    SmallSet<MCRegUnit, 8> RegUnitsToInvalidate;
+    SmallVector<MCRegUnit, 8> RegUnitsToInvalidate;
     auto InvalidateCopy = [&](MachineInstr *MI) {
       DestSourcePair CopyOperands = *isCopyInstr(*MI, TII, UseCopyInstr);
       auto [Dst, Src] = getDstSrcMCRegs(CopyOperands);
-      auto DstUnits = TRI.regunits(Dst);
-      auto SrcUnits = TRI.regunits(Src);
-      RegUnitsToInvalidate.insert_range(DstUnits);
-      RegUnitsToInvalidate.insert_range(SrcUnits);
+      llvm::append_range(RegUnitsToInvalidate, TRI.regunits(Dst));
+      llvm::append_range(RegUnitsToInvalidate, TRI.regunits(Src));
     };
 
     for (MCRegUnit Unit : TRI.regunits(Reg)) {
@@ -500,7 +501,7 @@ private:
   void backwardCopyPropagateBlock(MachineBasicBlock &MBB);
   void eliminateSpillageCopies(MachineBasicBlock &MBB);
   bool eraseIfRedundant(MachineInstr &Copy, MCRegister Dst, MCRegister Src);
-  void forwardUses(MachineInstr &MI);
+  bool forwardUses(MachineInstr &MI);
   void propagateDefs(MachineInstr &MI);
   bool isForwardableRegClassCopy(const MachineInstr &Copy,
                                  const MachineInstr &UseI, unsigned UseIdx);
@@ -824,9 +825,11 @@ bool MachineCopyPropagation::canUpdateSrcUsers(const MachineInstr &Copy,
 
 /// Look for available copies whose destination register is used by \p MI and
 /// replace the use in \p MI with the copy's source register.
-void MachineCopyPropagation::forwardUses(MachineInstr &MI) {
+bool MachineCopyPropagation::forwardUses(MachineInstr &MI) {
   if (!Tracker.hasAnyCopies())
-    return;
+    return false;
+
+  bool Forwarded = false;
 
   // Look for non-tied explicit vreg uses that have an active COPY
   // instruction that defines the physical register allocated to them.
@@ -921,7 +924,9 @@ void MachineCopyPropagation::forwardUses(MachineInstr &MI) {
 
     ++NumCopyForwards;
     Changed = true;
+    Forwarded = true;
   }
+  return Forwarded;
 }
 
 void MachineCopyPropagation::forwardCopyPropagateBlock(MachineBasicBlock &MBB) {
@@ -929,64 +934,79 @@ void MachineCopyPropagation::forwardCopyPropagateBlock(MachineBasicBlock &MBB) {
                     << "\n");
 
   for (MachineInstr &MI : llvm::make_early_inc_range(MBB)) {
+    if (MI.isPosition())
+      continue;
+    const bool IsMeta = MI.isMetaInstruction();
+    bool CheckedCopy = false;
+    std::optional<DestSourcePair> CopyOperands;
+
     if (Tracker.hasAnyCopies()) {
       // Analyze copies (which don't overlap themselves).
-      std::optional<DestSourcePair> CopyOperands =
-          isCopyInstr(MI, *TII, UseCopyInstr);
-      if (CopyOperands) {
-        auto [Dst, Src] = getDstSrcMCRegs(*CopyOperands);
-        if (!TRI->regsOverlap(Dst, Src)) {
-          // The two copies cancel out and the source of the first copy
-          // hasn't been overridden, eliminate the second one. e.g.
-          //  %ecx = COPY %eax
-          //  ... nothing clobbered eax.
-          //  %eax = COPY %ecx
-          // =>
-          //  %ecx = COPY %eax
-          //
-          // or
-          //
-          //  %ecx = COPY %eax
-          //  ... nothing clobbered eax.
-          //  %ecx = COPY %eax
-          // =>
-          //  %ecx = COPY %eax
-          if (eraseIfRedundant(MI, Dst, Src) || eraseIfRedundant(MI, Src, Dst))
-            continue;
+      if (!IsMeta) {
+        CheckedCopy = true;
+        CopyOperands = isCopyInstr(MI, *TII, UseCopyInstr);
+        if (CopyOperands) {
+          auto [Dst, Src] = getDstSrcMCRegs(*CopyOperands);
+          if (!TRI->regsOverlap(Dst, Src)) {
+            // The two copies cancel out and the source of the first copy
+            // hasn't been overridden, eliminate the second one. e.g.
+            //  %ecx = COPY %eax
+            //  ... nothing clobbered eax.
+            //  %eax = COPY %ecx
+            // =>
+            //  %ecx = COPY %eax
+            //
+            // or
+            //
+            //  %ecx = COPY %eax
+            //  ... nothing clobbered eax.
+            //  %ecx = COPY %eax
+            // =>
+            //  %ecx = COPY %eax
+            if (eraseIfRedundant(MI, Dst, Src) ||
+                eraseIfRedundant(MI, Src, Dst))
+              continue;
+          }
         }
       }
 
       // Clobber any earlyclobber regs first.
-      for (const MachineOperand &MO : MI.operands())
-        if (MO.isReg() && MO.isEarlyClobber()) {
-          MCRegister Reg = MO.getReg().asMCReg();
-          // If we have a tied earlyclobber, that means it is also read by this
-          // instruction, so we need to make sure we don't remove it as dead
-          // later.
-          if (MO.isTied())
-            readRegister(Reg, MI, RegularUse);
-          Tracker.clobberRegister(Reg, *TRI, *TII, UseCopyInstr);
-        }
+      if (!IsMeta) {
+        for (const MachineOperand &MO : MI.operands())
+          if (MO.isReg() && MO.isEarlyClobber()) {
+            MCRegister Reg = MO.getReg().asMCReg();
+            // If we have a tied earlyclobber, that means it is also read by
+            // this instruction, so we need to make sure we don't remove it as
+            // dead later.
+            if (MO.isTied())
+              readRegister(Reg, MI, RegularUse);
+            Tracker.clobberRegister(Reg, *TRI, *TII, UseCopyInstr);
+          }
+      }
 
-      forwardUses(MI);
+      if (forwardUses(MI))
+        CheckedCopy = false;
     }
 
     // Attempt to canonicalize/optimize the instruction now its arguments have
     // been mutated.  This may convert MI from a non-copy to a copy instruction.
-    if (TII->simplifyInstruction(MI)) {
-      Changed = true;
-      LLVM_DEBUG(dbgs() << "MCP: After simplifyInstruction: " << MI);
-    }
+    if (!IsMeta) {
+      if (TII->simplifyInstruction(MI)) {
+        Changed = true;
+        LLVM_DEBUG(dbgs() << "MCP: After simplifyInstruction: " << MI);
+        CheckedCopy = false;
+      }
 
-    std::optional<DestSourcePair> CopyOperands =
-        isCopyInstr(MI, *TII, UseCopyInstr);
-    if (CopyOperands) {
-      auto [Dst, Src] = getDstSrcMCRegs(*CopyOperands);
-      if (!TRI->regsOverlap(Dst, Src)) {
-        // FIXME: Document why this does not consider `RegSrc`, similar to how
-        // `backwardCopyPropagateBlock` does.
-        if (!isNeverRedundant(MI) && !isNeverRedundant(Dst))
-          MaybeDeadCopies.insert(&MI);
+      if (!CheckedCopy)
+        CopyOperands = isCopyInstr(MI, *TII, UseCopyInstr);
+      if (CopyOperands) {
+        auto [Dst, Src] = getDstSrcMCRegs(*CopyOperands);
+        if (!TRI->regsOverlap(Dst, Src)) {
+          // FIXME: Document why this does not consider `RegSrc`, similar to how
+          // `backwardCopyPropagateBlock` does.
+          if (!isNeverRedundant(MI) && !isNeverRedundant(Dst))
+            MaybeDeadCopies.insert(&MI);
+        }
       }
     }
 
@@ -1211,6 +1231,22 @@ void MachineCopyPropagation::backwardCopyPropagateBlock(
                     << "\n");
 
   for (MachineInstr &MI : llvm::make_early_inc_range(llvm::reverse(MBB))) {
+    if (MI.isPosition())
+      continue;
+    if (MI.isDebugInstr()) {
+      if (!Tracker.hasAnyCopies())
+        continue;
+      for (const MachineOperand &MO : MI.operands()) {
+        if (!MO.isReg() || !MO.getReg() || !MO.readsReg() || !MO.isDebug())
+          continue;
+        for (MCRegUnit Unit : TRI->regunits(MO.getReg().asMCReg())) {
+          if (auto *Copy = Tracker.findCopyDefViaUnit(Unit, *TRI))
+            CopyDbgUsers[Copy].insert(&MI);
+        }
+      }
+      continue;
+    }
+
     // Ignore non-trivial COPYs.
     std::optional<DestSourcePair> CopyOperands =
         isCopyInstr(MI, *TII, UseCopyInstr);
@@ -1659,6 +1695,8 @@ bool MachineCopyPropagation::run(MachineFunction &MF) {
   MRI = &MF.getRegInfo();
 
   for (MachineBasicBlock &MBB : MF) {
+    if (MBB.empty())
+      continue;
     if (IsSpillageCopyElimEnabled)
       eliminateSpillageCopies(MBB);
     backwardCopyPropagateBlock(MBB);
