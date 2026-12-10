@@ -283,8 +283,8 @@ static bool getSymTab(Value *V, ValueSymbolTable *&ST) {
   return false;
 }
 
-ValueName *Value::getValueName() const {
-  if (!HasName) return nullptr;
+ValueName *Value::getValueNameImpl() const {
+  assert(HasName && "Expected named value");
 
   LLVMContext &Ctx = getContext();
   auto I = Ctx.pImpl->ValueNames.find(this);
@@ -311,13 +311,8 @@ void Value::setValueName(ValueName *VN) {
   Ctx.pImpl->ValueNames[this] = VN;
 }
 
-StringRef Value::getName() const {
-  // Make sure the empty string is still a C string. For historical reasons,
-  // some clients want to call .data() on the result and expect it to be null
-  // terminated.
-  if (!hasName())
-    return StringRef("", 0);
-  return getValueName()->getKey();
+StringRef Value::getNameImpl() const {
+  return getValueNameImpl()->getKey();
 }
 
 void Value::setNameImpl(const Twine &NewName) {
@@ -392,7 +387,7 @@ void Value::setName(const Twine &NewName) {
     F->updateAfterNameChange();
 }
 
-void Value::takeName(Value *V) {
+void Value::takeNameImpl(Value *V) {
   assert(V != this && "Illegal call to this->takeName(this)!");
   ValueSymbolTable *ST = nullptr;
   // If this value has a name, drop it.

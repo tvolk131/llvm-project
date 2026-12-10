@@ -261,10 +261,15 @@ public:
 
   // All values can potentially be named.
   bool hasName() const { return HasName; }
-  LLVM_ABI ValueName *getValueName() const;
+  ValueName *getValueName() const {
+    return HasName ? getValueNameImpl() : nullptr;
+  }
   LLVM_ABI void setValueName(ValueName *VN);
 
 private:
+  LLVM_ABI ValueName *getValueNameImpl() const;
+  LLVM_ABI StringRef getNameImpl() const;
+  LLVM_ABI void takeNameImpl(Value *V);
   void destroyValueName();
   enum class ReplaceMetadataUses { No, Yes };
   void doRAUW(Value *New, ReplaceMetadataUses);
@@ -276,7 +281,14 @@ public:
   /// This guaranteed to return the same reference as long as the value is not
   /// modified.  If the value has a name, this does a hashtable lookup, so it's
   /// not free.
-  LLVM_ABI StringRef getName() const;
+  StringRef getName() const {
+    // Make sure the empty string is still a C string. For historical reasons,
+    // some clients want to call .data() on the result and expect it to be null
+    // terminated.
+    if (!HasName)
+      return StringRef("", 0);
+    return getNameImpl();
+  }
 
   /// Change the name of the value.
   ///
@@ -290,7 +302,12 @@ public:
   /// After taking V's name, sets V's name to empty.
   ///
   /// \note It is an error to call V->takeName(V).
-  LLVM_ABI void takeName(Value *V);
+  void takeName(Value *V) {
+    assert(V != this && "Illegal call to this->takeName(this)!");
+    if (!HasName && !V->HasName)
+      return;
+    takeNameImpl(V);
+  }
 
   LLVM_ABI std::string getNameOrAsOperand() const;
 
