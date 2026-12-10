@@ -308,6 +308,10 @@ private:
 //===----------------------------------------------------------------------===//
 
 LiveRange::iterator LiveRange::find(SlotIndex Pos) {
+  if (segments.empty() || segments.back().end <= Pos)
+    return end();
+  if (segments.front().end > Pos)
+    return begin();
   return llvm::partition_point(*this,
                                [&](const Segment &X) { return X.end <= Pos; });
 }
