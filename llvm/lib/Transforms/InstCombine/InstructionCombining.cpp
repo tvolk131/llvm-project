@@ -6102,6 +6102,7 @@ public:
 bool InstCombinerImpl::prepareWorklist(Function &F) {
   bool MadeIRChange = false;
   SmallVector<bool, 32> LiveBlocks(F.getMaxBlockNumber());
+  unsigned NumLiveBlocks = 0;
   SmallVector<Instruction *, 128> InstrsForInstructionWorklist;
   DenseMap<Constant *, Constant *> FoldedConstants;
   bool HasNoAliasScopeDecls = false;
@@ -6126,11 +6127,15 @@ bool InstCombinerImpl::prepareWorklist(Function &F) {
       continue;
     }
     LiveBlocks[BB->getNumber()] = true;
+    ++NumLiveBlocks;
 
     for (Instruction &Inst : llvm::make_early_inc_range(*BB)) {
       // ConstantProp instruction if trivially constant.
-      if (!Inst.use_empty() &&
-          (Inst.getNumOperands() == 0 || isa<Constant>(Inst.getOperand(0))))
+      if (!Inst.use_empty() && !isa<AllocaInst>(Inst) &&
+          (Inst.getNumOperands() == 0 ||
+           (isa<Constant>(Inst.getOperand(0)) &&
+            (!isa<BinaryOperator, CmpInst>(Inst) ||
+             isa<Constant>(Inst.getOperand(1))))))
         if (Constant *C = ConstantFoldInstruction(&Inst, DL, &TLI)) {
           bool IsDead = wouldInstructionBeTriviallyDead(&Inst, &TLI);
           auto *CB = dyn_cast<CallBase>(&Inst);
@@ -6208,15 +6213,17 @@ bool InstCombinerImpl::prepareWorklist(Function &F) {
   // Remove instructions inside unreachable blocks. This prevents the
   // instcombine code from having to deal with some bad special cases, and
   // reduces use counts of instructions.
-  for (BasicBlock &BB : F) {
-    if (LiveBlocks[BB.getNumber()])
-      continue;
+  if (NumLiveBlocks != F.getMaxBlockNumber()) {
+    for (BasicBlock &BB : F) {
+      if (LiveBlocks[BB.getNumber()])
+        continue;
 
-    unsigned NumDeadInstInBB;
-    NumDeadInstInBB = removeAllNonTerminatorAndEHPadInstructions(&BB);
+      unsigned NumDeadInstInBB;
+      NumDeadInstInBB = removeAllNonTerminatorAndEHPadInstructions(&BB);
 
-    MadeIRChange |= NumDeadInstInBB != 0;
-    NumDeadInst += NumDeadInstInBB;
+      MadeIRChange |= NumDeadInstInBB != 0;
+      NumDeadInst += NumDeadInstInBB;
+    }
   }
 
   // Only analyse alias scopes if the function actually contains a
