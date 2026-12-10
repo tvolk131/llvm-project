@@ -405,6 +405,8 @@ bool InstructionSelectImpl::selectInstr(MachineInstr &MI) {
 }
 
 bool InstructionSelectLegacy::runOnMachineFunction(MachineFunction &MF) {
+  if (MF.getProperties().hasFailedISel())
+    return false;
   InstructionSelectImpl Impl(OptLevel);
   return Impl.runOnMachineFunction(
       MF,

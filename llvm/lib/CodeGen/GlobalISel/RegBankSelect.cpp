@@ -1753,6 +1753,8 @@ void RegBankSelectImpl::MappingCost::print(raw_ostream &OS) const {
 }
 
 bool RegBankSelectLegacy::runOnMachineFunction(MachineFunction &MF) {
+  if (MF.getProperties().hasFailedISel())
+    return false;
   RegBankSelectImpl Impl(OptMode);
   return Impl.runOnMachineFunction(
       MF, this, nullptr,

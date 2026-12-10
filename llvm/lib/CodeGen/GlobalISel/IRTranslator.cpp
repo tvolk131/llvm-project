@@ -5493,6 +5493,13 @@ bool IRTranslatorImpl::runOnMachineFunction(
 bool IRTranslatorLegacy::runOnMachineFunction(MachineFunction &MF) {
   const TargetSubtargetInfo &Subtarget = MF.getSubtarget();
   Function &F = MF.getFunction();
+  if (Subtarget.getCallLowering()->fallBackToDAGISel(MF) &&
+      MF.getTarget().Options.GlobalISelAbort != GlobalISelAbortMode::Enable &&
+      !OptimizationRemarkEmitter::allowExtraAnalysis(F,
+                                                     "gisel-ir-translator")) {
+    MF.getProperties().setFailedISel();
+    return false;
+  }
 
   bool ShouldSkipOpts = skipFunction(MF.getFunction());
   return Impl->runOnMachineFunction(

@@ -214,6 +214,7 @@ class GISelCSEAnalysisWrapper {
   GISelCSEInfo Info;
   MachineFunction *MF = nullptr;
   bool AlreadyComputed = false;
+  bool HasData = false;
 
 public:
   /// Takes a CSEConfigBase object that defines what opcodes get CSEd.
@@ -223,7 +224,12 @@ public:
   LLVM_ABI GISelCSEInfo &get(std::unique_ptr<CSEConfigBase> CSEOpt);
   void setMF(MachineFunction &MFunc) { MF = &MFunc; }
   void setComputed(bool Computed) { AlreadyComputed = Computed; }
-  void releaseMemory() { Info.releaseMemory(); }
+  void releaseMemory() {
+    if (HasData) {
+      Info.releaseMemory();
+      HasData = false;
+    }
+  }
 };
 
 class GISelCSEAnalysis : public AnalysisInfoMixin<GISelCSEAnalysis> {

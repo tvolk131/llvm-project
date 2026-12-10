@@ -386,6 +386,8 @@ runLegalizerOnMachineFunction(MachineFunction &MF,
 }
 
 bool LegalizerLegacy::runOnMachineFunction(MachineFunction &MF) {
+  if (MF.getProperties().hasFailedISel())
+    return false;
   GISelCSEAnalysisWrapper &Wrapper =
       getAnalysis<GISelCSEAnalysisWrapperPass>().getCSEWrapper();
   const TargetSubtargetInfo &Subtarget = MF.getSubtarget();
