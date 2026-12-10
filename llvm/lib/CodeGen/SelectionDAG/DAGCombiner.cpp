@@ -861,26 +861,18 @@ static const MDNode *getCommonMemCacheHint(const RangeT &Nodes) {
                          ISD::NodeType ExtType);
   };
 
-/// This class is a DAGUpdateListener that removes any deleted
-/// nodes from the worklist.
-class WorklistRemover : public SelectionDAG::DAGUpdateListener {
+/// This class is a DAGUpdateListener that keeps DAGCombiner's worklist and
+/// pruning list synchronized as nodes are inserted and deleted.
+class WorklistUpdater : public SelectionDAG::DAGUpdateListener {
   DAGCombiner &DC;
 
 public:
-  explicit WorklistRemover(DAGCombiner &dc)
-    : SelectionDAG::DAGUpdateListener(dc.getDAG()), DC(dc) {}
+  explicit WorklistUpdater(DAGCombiner &dc)
+      : SelectionDAG::DAGUpdateListener(dc.getDAG()), DC(dc) {}
 
   void NodeDeleted(SDNode *N, SDNode *E) override {
     DC.removeFromWorklist(N);
   }
-};
-
-class WorklistInserter : public SelectionDAG::DAGUpdateListener {
-  DAGCombiner &DC;
-
-public:
-  explicit WorklistInserter(DAGCombiner &dc)
-      : SelectionDAG::DAGUpdateListener(dc.getDAG()), DC(dc) {}
 
   // FIXME: Ideally we could add N to the worklist, but this causes exponential
   //        compile time costs in large DAGs, e.g. Halide.
@@ -1408,7 +1400,6 @@ SDValue DAGCombiner::CombineTo(SDNode *N, const SDValue *To, unsigned NumTo,
             N->getValueType(i) == To[i].getValueType()) &&
            "Cannot combine value to value of different type!");
 
-  WorklistRemover DeadNodes(*this);
   DAG.ReplaceAllUsesWith(N, To);
   if (AddTo) {
     // Push the new nodes and any users onto the worklist
@@ -1814,7 +1805,7 @@ void DAGCombiner::Run(CombineLevel AtLevel) {
   bool UseTopologicalSorting =
       valueOr(Opts.combiner_topological_sorting, TLI.useTopologicalSorting());
 
-  WorklistInserter AddNodes(*this);
+  WorklistUpdater UpdateWorklist(*this);
 
   if (UseTopologicalSorting)
     DAG.AssignTopologicalOrder();
@@ -1843,10 +1834,10 @@ void DAGCombiner::Run(CombineLevel AtLevel) {
     // If N has no uses, it is dead.  Make sure to revisit all N's operands once
     // N is deleted from the DAG, since they too may now be dead or may have a
     // reduced number of uses, allowing other xforms.
-    if (recursivelyDeleteUnusedNodes(N))
+    if (N->use_empty()) {
+      recursivelyDeleteUnusedNodes(N);
       continue;
-
-    WorklistRemover DeadNodes(*this);
+    }
 
     // If this combine is running after legalizing the DAG, re-legalize any
     // nodes pulled off the worklist.
@@ -2428,7 +2419,6 @@ SDValue DAGCombiner::visitTokenFactor(SDNode *N) {
 
 /// MERGE_VALUES can always be eliminated.
 SDValue DAGCombiner::visitMERGE_VALUES(SDNode *N) {
-  WorklistRemover DeadNodes(*this);
   // Replacing results may cause a different MERGE_VALUES to suddenly
   // be CSE'd with N, and carry its uses with it. Iterate until no
   // uses remain, to ensure that the node can be safely deleted.
@@ -17595,7 +17585,6 @@ SDValue DAGCombiner::reduceLoadWidth(SDNode *N) {
                           LN0->getMMOMetadataForSubAccess());
 
   // Replace the old load's chain with the new load's chain.
-  WorklistRemover DeadNodes(*this);
   DAG.ReplaceAllUsesOfValueWith(N0.getValue(1), Load.getValue(1));
 
   // Replace old load value for multi-use freeze so all users benefit.
@@ -22069,7 +22058,6 @@ bool DAGCombiner::CombineToPreIndexedLoadStore(SDNode *N) {
   ++NodesCombined;
   LLVM_DEBUG(dbgs() << "\nReplacing.4 "; N->dump(&DAG); dbgs() << "\nWith: ";
              Result.dump(&DAG); dbgs() << '\n');
-  WorklistRemover DeadNodes(*this);
   if (IsLoad) {
     DAG.ReplaceAllUsesOfValueWith(SDValue(N, 0), Result.getValue(0));
     DAG.ReplaceAllUsesOfValueWith(SDValue(N, 1), Result.getValue(2));
@@ -22262,7 +22250,6 @@ bool DAGCombiner::CombineToPostIndexedLoadStore(SDNode *N) {
   ++NodesCombined;
   LLVM_DEBUG(dbgs() << "\nReplacing.5 "; N->dump(&DAG); dbgs() << "\nWith: ";
              Result.dump(&DAG); dbgs() << '\n');
-  WorklistRemover DeadNodes(*this);
   if (IsLoad) {
     DAG.ReplaceAllUsesOfValueWith(SDValue(N, 0), Result.getValue(0));
     DAG.ReplaceAllUsesOfValueWith(SDValue(N, 1), Result.getValue(2));
@@ -22589,7 +22576,6 @@ SDValue DAGCombiner::visitLOAD(SDNode *N) {
         LLVM_DEBUG(dbgs() << "\nReplacing.6 "; N->dump(&DAG);
                    dbgs() << "\nWith chain: "; Chain.dump(&DAG);
                    dbgs() << "\n");
-        WorklistRemover DeadNodes(*this);
         DAG.ReplaceAllUsesOfValueWith(SDValue(N, 1), Chain);
         AddUsersToWorklist(Chain.getNode());
         if (N->use_empty())
@@ -22620,7 +22606,6 @@ SDValue DAGCombiner::visitLOAD(SDNode *N) {
         LLVM_DEBUG(dbgs() << "\nReplacing.7 "; N->dump(&DAG);
                    dbgs() << "\nWith: "; Poison.dump(&DAG);
                    dbgs() << " and 2 other values\n");
-        WorklistRemover DeadNodes(*this);
         DAG.ReplaceAllUsesOfValueWith(SDValue(N, 0), Poison);
         DAG.ReplaceAllUsesOfValueWith(SDValue(N, 1), Index);
         DAG.ReplaceAllUsesOfValueWith(SDValue(N, 2), Chain);
@@ -23546,7 +23531,6 @@ SDValue DAGCombiner::ReduceLoadOpStoreWidth(SDNode *N) {
     AddToWorklist(NewPtr.getNode());
     AddToWorklist(NewLD.getNode());
     AddToWorklist(NewVal.getNode());
-    WorklistRemover DeadNodes(*this);
     DAG.ReplaceAllUsesOfValueWith(N0.getValue(1), NewLD.getValue(1));
     ++OpsNarrowed;
     return NewST;
@@ -23599,7 +23583,6 @@ SDValue DAGCombiner::TransformFPLoadStorePair(SDNode *N) {
 
     AddToWorklist(NewLD.getNode());
     AddToWorklist(NewST.getNode());
-    WorklistRemover DeadNodes(*this);
     DAG.ReplaceAllUsesOfValueWith(Value.getValue(1), NewLD.getValue(1));
     ++LdStFP2Int;
     return NewST;
