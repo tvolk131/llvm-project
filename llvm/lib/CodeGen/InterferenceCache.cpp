@@ -177,15 +177,17 @@ void InterferenceCache::Entry::update(unsigned MBBNum) {
 
     // Also check for register mask interference.
     RegMaskSlots = LIS->getRegMaskSlotsInBlock(MBBNum);
-    RegMaskBits = LIS->getRegMaskBitsInBlock(MBBNum);
-    SlotIndex Limit = BI->First.isValid() ? BI->First : Stop;
-    for (unsigned i = 0, e = RegMaskSlots.size();
-         i != e && RegMaskSlots[i] < Limit; ++i)
-      if (MachineOperand::clobbersPhysReg(RegMaskBits[i], PhysReg)) {
-        // Register mask i clobbers PhysReg before the LIU interference.
-        BI->First = RegMaskSlots[i];
-        break;
-      }
+    if (!RegMaskSlots.empty()) {
+      RegMaskBits = LIS->getRegMaskBitsInBlock(MBBNum);
+      SlotIndex Limit = BI->First.isValid() ? BI->First : Stop;
+      for (unsigned i = 0, e = RegMaskSlots.size();
+           i != e && RegMaskSlots[i] < Limit; ++i)
+        if (MachineOperand::clobbersPhysReg(RegMaskBits[i], PhysReg)) {
+          // Register mask i clobbers PhysReg before the LIU interference.
+          BI->First = RegMaskSlots[i];
+          break;
+        }
+    }
 
     PrevPos = Stop;
     if (BI->First.isValid())
@@ -201,47 +203,46 @@ void InterferenceCache::Entry::update(unsigned MBBNum) {
     std::tie(Start, Stop) = Indexes->getMBBRange(&*MFI);
   }
 
-  // Check for last interference in block.
+  // Check for last interference in block (both virtual and fixed).
   for (RegUnitInfo &RUI : RegUnits) {
-    LiveIntervalUnion::SegmentIter &I = RUI.VirtI;
-    if (!I.valid() || I.start() >= Stop)
-      continue;
-    I.advanceTo(Stop);
-    bool Backup = !I.valid() || I.start() >= Stop;
-    if (Backup)
-      --I;
-    SlotIndex StopI = I.stop();
-    if (!BI->Last.isValid() || StopI > BI->Last)
-      BI->Last = StopI;
-    if (Backup)
-      ++I;
-  }
+    LiveIntervalUnion::SegmentIter &VI = RUI.VirtI;
+    if (VI.valid() && VI.start() < Stop) {
+      VI.advanceTo(Stop);
+      bool Backup = !VI.valid() || VI.start() >= Stop;
+      if (Backup)
+        --VI;
+      SlotIndex StopI = VI.stop();
+      if (!BI->Last.isValid() || StopI > BI->Last)
+        BI->Last = StopI;
+      if (Backup)
+        ++VI;
+    }
 
-  // Fixed interference.
-  for (RegUnitInfo &RUI : RegUnits) {
-    LiveInterval::iterator &I = RUI.FixedI;
+    LiveInterval::iterator &FI = RUI.FixedI;
     LiveRange *LR = RUI.Fixed;
-    if (I == LR->end() || I->start >= Stop)
-      continue;
-    I = LR->advanceTo(I, Stop);
-    bool Backup = I == LR->end() || I->start >= Stop;
-    if (Backup)
-      --I;
-    SlotIndex StopI = I->end;
-    if (!BI->Last.isValid() || StopI > BI->Last)
-      BI->Last = StopI;
-    if (Backup)
-      ++I;
+    if (FI != LR->end() && FI->start < Stop) {
+      FI = LR->advanceTo(FI, Stop);
+      bool Backup = FI == LR->end() || FI->start >= Stop;
+      if (Backup)
+        --FI;
+      SlotIndex StopI = FI->end;
+      if (!BI->Last.isValid() || StopI > BI->Last)
+        BI->Last = StopI;
+      if (Backup)
+        ++FI;
+    }
   }
 
   // Also check for register mask interference.
-  SlotIndex Limit = BI->Last.isValid() ? BI->Last : Start;
-  for (unsigned i = RegMaskSlots.size();
-       i && RegMaskSlots[i-1].getDeadSlot() > Limit; --i)
-    if (MachineOperand::clobbersPhysReg(RegMaskBits[i-1], PhysReg)) {
-      // Register mask i-1 clobbers PhysReg after the LIU interference.
-      // Model the regmask clobber as a dead def.
-      BI->Last = RegMaskSlots[i-1].getDeadSlot();
-      break;
-    }
+  if (!RegMaskSlots.empty()) {
+    SlotIndex Limit = BI->Last.isValid() ? BI->Last : Start;
+    for (unsigned i = RegMaskSlots.size();
+         i && RegMaskSlots[i - 1].getDeadSlot() > Limit; --i)
+      if (MachineOperand::clobbersPhysReg(RegMaskBits[i - 1], PhysReg)) {
+        // Register mask i-1 clobbers PhysReg after the LIU interference.
+        // Model the regmask clobber as a dead def.
+        BI->Last = RegMaskSlots[i - 1].getDeadSlot();
+        break;
+      }
+  }
 }
