@@ -217,9 +217,13 @@ bool DAGTypeLegalizer::run() {
   }
 
   // Now that we have a set of nodes to process, handle them all.
+#ifndef EXPENSIVE_CHECKS
+  const bool EnableChecking =
+      DAG.getSelectionDAGOptions().enable_legalize_types_checking;
+#endif
   while (!Worklist.empty()) {
 #ifndef EXPENSIVE_CHECKS
-    if (DAG.getSelectionDAGOptions().enable_legalize_types_checking)
+    if (LLVM_UNLIKELY(EnableChecking))
 #endif
       PerformExpensiveChecks();
 
@@ -227,9 +231,13 @@ bool DAGTypeLegalizer::run() {
     assert(N->getNodeId() == ReadyToProcess &&
            "Node should be ready if on worklist!");
 
-    // Preserve fast math flags
+    // Preserve fast math flags only when present or overriding an active
+    // inserter so SelectionDAG::getNode skips FlagInserter on integer/pointer
+    // nodes.
     SDNodeFlags FastMathFlags = N->getFlags() & SDNodeFlags::FastMathFlags;
-    SelectionDAG::FlagInserter FlagsInserter(DAG, FastMathFlags);
+    std::optional<SelectionDAG::FlagInserter> FlagsInserter;
+    if (!(FastMathFlags == SDNodeFlags()) || DAG.getFlagInserter())
+      FlagsInserter.emplace(DAG, FastMathFlags);
 
     LLVM_DEBUG(dbgs() << "\nLegalizing node: "; N->dump(&DAG));
     if (IgnoreNodeResults(N)) {
