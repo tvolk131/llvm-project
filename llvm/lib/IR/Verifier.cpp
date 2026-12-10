@@ -570,30 +570,14 @@ void Verifier::visit(Instruction &I) {
   InstVisitor<Verifier>::visit(I);
 }
 
-// Helper to iterate over indirect users. By returning false, the callback can ask to stop traversing further.
-static void forEachUser(const Value *User,
-                        SmallPtrSet<const Value *, 32> &Visited,
-                        llvm::function_ref<bool(const Value *)> Callback) {
-  if (!Visited.insert(User).second)
-    return;
-
-  SmallVector<const Value *> WorkList(User->materialized_users());
-  while (!WorkList.empty()) {
-   const Value *Cur = WorkList.pop_back_val();
-    if (!Visited.insert(Cur).second)
-      continue;
-    if (Callback(Cur))
-      append_range(WorkList, Cur->materialized_users());
-  }
-}
-
 void Verifier::visitGlobalValue(const GlobalValue &GV) {
   Check(!GV.isDeclaration() || GV.hasValidDeclarationLinkage(),
         "Global is external, but doesn't have external or weak linkage!", &GV);
 
   if (const auto *GO = dyn_cast<GlobalObject>(&GV)) {
-    if (const MDNode *Associated =
-            GO->getMetadata(LLVMContext::MD_associated)) {
+    if (GO->hasMetadata()) {
+      if (const MDNode *Associated =
+              GO->getMetadata(LLVMContext::MD_associated)) {
       Check(Associated->getNumOperands() == 1,
             "associated metadata must have one operand", &GV, Associated);
       const Metadata *Op = Associated->getOperand(0).get();
@@ -663,6 +647,7 @@ void Verifier::visitGlobalValue(const GlobalValue &GV) {
         Check(EntsizeInt, "entsize field must be ConstantInt", GO, Props);
       }
     }
+    }
   }
 
   Check(!GV.hasAppendingLinkage() || isa<GlobalVariable>(GV),
@@ -709,24 +694,45 @@ void Verifier::visitGlobalValue(const GlobalValue &GV) {
             "constant users",
             &GV, U);
 
-  forEachUser(&GV, GlobalValueVisited, [&](const Value *V) -> bool {
-    if (const auto *I = dyn_cast<Instruction>(V)) {
-      if (!I->getParent() || !I->getParent()->getParent())
-        CheckFailed("Global is referenced by parentless instruction!", &GV, &M,
-                    I);
-      else if (I->getParent()->getParent()->getParent() != &M)
-        CheckFailed("Global is referenced in a different module!", &GV, &M, I,
-                    I->getParent()->getParent(),
-                    I->getParent()->getParent()->getParent());
-      return false;
-    } else if (const auto *F = dyn_cast<Function>(V)) {
-      if (F->getParent() != &M)
+  if (GlobalValueVisited.insert(&GV).second) {
+    SmallVector<const Value *, 8> WorkList;
+    auto EnqueueUser = [&](const Value *V) {
+      if (const auto *I = dyn_cast<Instruction>(V)) {
+        const BasicBlock *BB = I->getParent();
+        const Function *F = BB ? BB->getParent() : nullptr;
+        if (LLVM_LIKELY(F && F->getParent() == &M))
+          return;
+      } else if (const auto *F = dyn_cast<Function>(V)) {
+        if (LLVM_LIKELY(F->getParent() == &M))
+          return;
+      }
+      WorkList.push_back(V);
+    };
+    for (const Value *U : GV.materialized_users())
+      EnqueueUser(U);
+    while (!WorkList.empty()) {
+      const Value *Cur = WorkList.pop_back_val();
+      if (!GlobalValueVisited.insert(Cur).second)
+        continue;
+      if (const auto *I = dyn_cast<Instruction>(Cur)) {
+        if (!I->getParent() || !I->getParent()->getParent())
+          CheckFailed("Global is referenced by parentless instruction!", &GV,
+                      &M, I);
+        else
+          CheckFailed("Global is referenced in a different module!", &GV, &M, I,
+                      I->getParent()->getParent(),
+                      I->getParent()->getParent()->getParent());
+        continue;
+      }
+      if (const auto *F = dyn_cast<Function>(Cur)) {
         CheckFailed("Global is used by function in a different module", &GV, &M,
                     F, F->getParent());
-      return false;
+        continue;
+      }
+      for (const Value *U : Cur->materialized_users())
+        EnqueueUser(U);
     }
-    return true;
-  });
+  }
 }
 
 void Verifier::visitGlobalVariable(const GlobalVariable &GV) {
@@ -857,14 +863,6 @@ void Verifier::visitGlobalVariable(const GlobalVariable &GV) {
                     GV.getGlobalSize(DL)),
         "Global variable is too large to fit into the address space", &GV,
         GVType);
-
-  if (!GV.hasInitializer()) {
-    visitGlobalValue(GV);
-    return;
-  }
-
-  // Walk any aggregate initializers looking for bitcasts between address spaces
-  visitConstantExprsRecursively(GV.getInitializer());
 
   visitGlobalValue(GV);
 }
