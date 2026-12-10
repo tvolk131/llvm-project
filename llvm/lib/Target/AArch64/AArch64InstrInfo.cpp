@@ -192,6 +192,8 @@ unsigned AArch64InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
     assert(Desc.getSize() == 4 && "Unexpected instruction size");
     return 4;
   }
+  if (MI.isMetaInstruction())
+    return 0;
 
   unsigned NumBytes = getInstSizeInBytesNoGuard(MI);
 
