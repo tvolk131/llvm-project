@@ -108,8 +108,22 @@ MachineInstr::MachineInstr(MachineFunction &MF, const MCInstrDesc &TID,
     Operands = MF.allocateOperandArray(CapOperands);
   }
 
-  if (!NoImp)
-    addImplicitDefUseOperands(MF);
+  if (!NoImp) {
+    auto ImpDefs = MCID->implicit_defs();
+    auto ImpUses = MCID->implicit_uses();
+    for (MCPhysReg ImpDef : ImpDefs) {
+      MachineOperand *MO = new (Operands + NumOperands++)
+          MachineOperand(MachineOperand::CreateReg(ImpDef, true, true));
+      MO->ParentMI = this;
+    }
+    for (MCPhysReg ImpUse : ImpUses) {
+      MachineOperand *MO = new (Operands + NumOperands++)
+          MachineOperand(MachineOperand::CreateReg(ImpUse, false, true));
+      MO->ParentMI = this;
+      if (LLVM_UNLIKELY(isDebugInstr()))
+        MO->setIsDebug();
+    }
+  }
 }
 
 /// MachineInstr ctor - Copies MachineInstr arg exactly.
@@ -119,19 +133,17 @@ MachineInstr::MachineInstr(MachineFunction &MF, const MachineInstr &MI)
     : MCID(&MI.getDesc()), NumOperands(0), Flags(0), AsmPrinterFlags(0),
       Opcode(MI.getOpcode()), DebugInstrNum(0), Info(MI.Info),
       DbgLoc(MI.getDebugLoc()) {
-  CapOperands = OperandCapacity::get(MI.getNumOperands());
-  Operands = MF.allocateOperandArray(CapOperands);
-
-  // Copy operands.
-  for (const MachineOperand &MO : MI.operands())
-    addOperand(MF, MO);
-
-  // Replicate ties between the operands, which addOperand was not
-  // able to do reliably.
-  for (unsigned i = 0, e = getNumOperands(); i < e; ++i) {
-    MachineOperand &NewMO = getOperand(i);
-    const MachineOperand &OrigMO = MI.getOperand(i);
-    NewMO.TiedTo = OrigMO.TiedTo;
+  if (unsigned NumOps = MI.getNumOperands()) {
+    CapOperands = OperandCapacity::get(NumOps);
+    Operands = MF.allocateOperandArray(CapOperands);
+    for (unsigned i = 0; i != NumOps; ++i) {
+      MachineOperand *NewMO =
+          new (Operands + i) MachineOperand(MI.Operands[i]);
+      NewMO->ParentMI = this;
+      if (NewMO->isReg())
+        NewMO->Contents.Reg.Prev = nullptr;
+    }
+    NumOperands = NumOps;
   }
 
   // Copy all the sensible flags.
@@ -205,7 +217,7 @@ void MachineInstr::addOperand(MachineFunction &MF, const MachineOperand &Op) {
   assert(MCID && "Cannot add operands before providing an instr descriptor");
 
   // Check if we're adding one of our existing operands.
-  if (&Op >= Operands && &Op < Operands + NumOperands) {
+  if (LLVM_UNLIKELY(&Op >= Operands && &Op < Operands + NumOperands)) {
     // This is unusual: MI->addOperand(MI->getOperand(i)).
     // If adding Op requires reallocating or moving existing operands around,
     // the Op reference could go stale. Support it by copying Op.
@@ -272,16 +284,19 @@ void MachineInstr::addOperand(MachineFunction &MF, const MachineOperand &Op) {
     // The MCID operand information isn't accurate until we start adding
     // explicit operands. The implicit operands are added first, then the
     // explicits are inserted before them.
-    if (!isImpReg) {
-      // Tie uses to defs as indicated in MCInstrDesc.
-      if (NewMO->isUse()) {
-        int DefIdx = MCID->getOperandConstraint(OpNo, MCOI::TIED_TO);
-        if (DefIdx != -1)
-          tieOperands(DefIdx, OpNo);
+    if (!isImpReg && OpNo < MCID->getNumOperands()) {
+      if (uint32_t Constraints = MCID->operands()[OpNo].Constraints) {
+        // Tie uses to defs as indicated in MCInstrDesc.
+        if (NewMO->isUse()) {
+          int DefIdx = MCID->getOperandConstraint(OpNo, MCOI::TIED_TO);
+          if (DefIdx != -1)
+            tieOperands(DefIdx, OpNo);
+        }
+        // If the register operand is flagged as early, mark the operand as
+        // such.
+        if (Constraints & (1u << MCOI::EARLY_CLOBBER))
+          NewMO->setIsEarlyClobber(true);
       }
-      // If the register operand is flagged as early, mark the operand as such.
-      if (MCID->getOperandConstraint(OpNo, MCOI::EARLY_CLOBBER) != -1)
-        NewMO->setIsEarlyClobber(true);
     }
     // Ensure debug instructions set debug flag on register uses.
     if (NewMO->isUse() && isDebugInstr())
