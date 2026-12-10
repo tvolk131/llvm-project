@@ -19,6 +19,7 @@
 
 #include "llvm/CodeGen/MachineLateInstrsCleanup.h"
 #include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/PointerIntPair.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/CodeGen/MFPropsModifier.h"
@@ -50,9 +51,11 @@ class MachineLateInstrsCleanup {
   const TargetInstrInfo *TII = nullptr;
 
   // Data structures to map regs to their definitions and kills per MBB.
-  struct Reg2MIMap : public SmallDenseMap<Register, MachineInstr *> {
-    bool hasIdentical(Register Reg, MachineInstr *ArgMI) {
-      MachineInstr *MI = lookup(Reg);
+  // The int bit records whether the definition is a spill-slot reload.
+  using DefInfo = PointerIntPair<MachineInstr *, 1, bool>;
+  struct Reg2MIMap : public SmallDenseMap<Register, DefInfo> {
+    bool hasIdentical(Register Reg, MachineInstr *ArgMI) const {
+      MachineInstr *MI = lookup(Reg).getPointer();
       return MI && MI->isIdenticalTo(*ArgMI);
     }
   };
@@ -128,9 +131,13 @@ bool MachineLateInstrsCleanup::run(MachineFunction &MF) {
 
   // Visit all MBBs in an order that maximises the reuse from predecessors.
   bool Changed = false;
-  ReversePostOrderTraversal<MachineFunction *> RPOT(&MF);
-  for (MachineBasicBlock *MBB : RPOT)
-    Changed |= processBlock(MBB);
+  if (MF.size() == 1) {
+    Changed = processBlock(&MF.front());
+  } else {
+    ReversePostOrderTraversal<MachineFunction *> RPOT(&MF);
+    for (MachineBasicBlock *MBB : RPOT)
+      Changed |= processBlock(MBB);
+  }
 
   return Changed;
 }
@@ -154,7 +161,7 @@ void MachineLateInstrsCleanup::clearKillsForDef(Register Reg,
 
   // Definition in current MBB: done.
   Reg2MIMap &MBBDefs = RegDefs[MBB->getNumber()];
-  MachineInstr *DefMI = MBBDefs[Reg];
+  MachineInstr *DefMI = MBBDefs[Reg].getPointer();
   assert(DefMI->isIdenticalTo(*ToRemoveMI) && "Previous def not identical?");
   if (DefMI->getParent() == MBB)
     return;
@@ -194,33 +201,43 @@ static bool isSpillSlotReload(const MachineInstr &MI,
 // instruction. Apart from invariant memory it may read a spill slot,
 // since processBlock() keeps track of stores that may write the slot.
 static bool isCandidate(const MachineInstr *MI, Register &DefedReg,
-                        Register FrameReg, const TargetInstrInfo &TII,
+                        bool &IsReload, Register FrameReg,
+                        const TargetInstrInfo &TII,
                         const MachineFrameInfo &MFI) {
   DefedReg = MCRegister::NoRegister;
+  IsReload = false;
+  if (MI->isImplicitDef() || MI->isInlineAsm())
+    return false;
+  unsigned NumOps = MI->getNumOperands();
+  if (NumOps == 0)
+    return false;
+  const MachineOperand &MO0 = MI->getOperand(0);
+  if (!MO0.isReg() || !MO0.isDef() || MO0.isImplicit() || MO0.isDead())
+    return false;
+  Register Reg0 = MO0.getReg();
+  if (!Reg0.isValid())
+    return false;
+  for (unsigned i = 1; i != NumOps; ++i) {
+    const MachineOperand &MO = MI->getOperand(i);
+    if (MO.isReg()) {
+      if (MO.isDef() || (MO.getReg() && MO.getReg() != FrameReg))
+        return false;
+    } else if (!(MO.isImm() || MO.isCImm() || MO.isFPImm() || MO.isCPI() ||
+                 MO.isGlobal() || MO.isSymbol())) {
+      return false;
+    }
+  }
   // SawStore makes isSafeToMove() reject every load that is not invariant, on
   // the grounds that a store may have changed what it reads. Spill-slot reloads
   // are excluded from this check because processBlock() drops such a reload
   // when it sees an instruction that may write the slot. An epilogue reload is
   // kept, since deleting it might break SEH/WinCFI unwind info.
-  bool SawStore = !isSpillSlotReload(*MI, TII, MFI) ||
-                  MI->getFlag(MachineInstr::FrameDestroy);
-  if (!MI->isSafeToMove(SawStore) || MI->isImplicitDef() || MI->isInlineAsm())
+  IsReload = isSpillSlotReload(*MI, TII, MFI);
+  bool SawStore = !IsReload || MI->getFlag(MachineInstr::FrameDestroy);
+  if (!MI->isSafeToMove(SawStore))
     return false;
-  for (unsigned i = 0, e = MI->getNumOperands(); i != e; ++i) {
-    const MachineOperand &MO = MI->getOperand(i);
-    if (MO.isReg()) {
-      if (MO.isDef()) {
-        if (i == 0 && !MO.isImplicit() && !MO.isDead())
-          DefedReg = MO.getReg();
-        else
-          return false;
-      } else if (MO.getReg() && MO.getReg() != FrameReg)
-        return false;
-    } else if (!(MO.isImm() || MO.isCImm() || MO.isFPImm() || MO.isCPI() ||
-                 MO.isGlobal() || MO.isSymbol()))
-      return false;
-  }
-  return DefedReg.isValid();
+  DefedReg = Reg0;
+  return true;
 }
 
 bool MachineLateInstrsCleanup::processBlock(MachineBasicBlock *MBB) {
@@ -232,16 +249,21 @@ bool MachineLateInstrsCleanup::processBlock(MachineBasicBlock *MBB) {
   if (!MBB->pred_empty() && !MBB->isEHPad() &&
       !MBB->isInlineAsmBrIndirectTarget()) {
     MachineBasicBlock *FirstPred = *MBB->pred_begin();
-    for (auto [Reg, DefMI] : RegDefs[FirstPred->getNumber()])
-      if (llvm::all_of(
-              drop_begin(MBB->predecessors()),
-              [&, &Reg = Reg, &DefMI = DefMI](const MachineBasicBlock *Pred) {
-                return RegDefs[Pred->getNumber()].hasIdentical(Reg, DefMI);
-              })) {
-        MBBDefs[Reg] = DefMI;
-        LLVM_DEBUG(dbgs() << "Reusable instruction from pred(s): in "
-                          << printMBBReference(*MBB) << ":  " << *DefMI);
+    const Reg2MIMap &FirstPredDefs = RegDefs[FirstPred->getNumber()];
+    if (!FirstPredDefs.empty()) {
+      for (auto [Reg, DefEntry] : FirstPredDefs) {
+        MachineInstr *DefMI = DefEntry.getPointer();
+        if (llvm::all_of(
+                drop_begin(MBB->predecessors()),
+                [&, &Reg = Reg](const MachineBasicBlock *Pred) {
+                  return RegDefs[Pred->getNumber()].hasIdentical(Reg, DefMI);
+                })) {
+          MBBDefs[Reg] = DefEntry;
+          LLVM_DEBUG(dbgs() << "Reusable instruction from pred(s): in "
+                            << printMBBReference(*MBB) << ":  " << *DefMI);
+        }
       }
+    }
   }
 
   // Process MBB.
@@ -249,6 +271,9 @@ bool MachineLateInstrsCleanup::processBlock(MachineBasicBlock *MBB) {
   const MachineFrameInfo &MFI = MF->getFrameInfo();
   Register FrameReg = TRI->getFrameRegister(*MF);
   for (MachineInstr &MI : llvm::make_early_inc_range(*MBB)) {
+    if (MI.isDebugInstr())
+      continue;
+
     // If FrameReg is modified, no previous load-address instructions (using
     // it) are valid.
     if (MI.modifiesRegister(FrameReg, TRI)) {
@@ -258,13 +283,16 @@ bool MachineLateInstrsCleanup::processBlock(MachineBasicBlock *MBB) {
     }
 
     Register DefedReg;
-    bool IsCandidate = isCandidate(&MI, DefedReg, FrameReg, *TII, MFI);
+    bool IsReload = false;
+    bool IsCandidate =
+        isCandidate(&MI, DefedReg, IsReload, FrameReg, *TII, MFI);
 
     // Check for an earlier identical and reusable instruction.
-    if (IsCandidate && MBBDefs.hasIdentical(DefedReg, &MI)) {
+    if (IsCandidate && !MBBDefs.empty() &&
+        MBBDefs.hasIdentical(DefedReg, &MI)) {
       LLVM_DEBUG(dbgs() << "Removing redundant instruction in "
                         << printMBBReference(*MBB) << ":  " << MI);
-      if (isSpillSlotReload(MI, *TII, MFI))
+      if (IsReload)
         ++NumSpillSlotReloadsRemoved;
       removeRedundantDef(&MI);
       Changed = true;
@@ -274,27 +302,46 @@ bool MachineLateInstrsCleanup::processBlock(MachineBasicBlock *MBB) {
     // Clear any entries in map that MI clobbers. A register redefinition
     // invalidates every kind of tracked instruction, and a store that may write
     // a spill slot invalidates a reload of that slot.
-    bool MIMayStore = MI.mayStore();
-    MBBDefs.remove_if([&](const auto &Entry) {
-      Register Reg = Entry.first;
-      if (MI.modifiesRegister(Reg, TRI) ||
-          (MIMayStore && isSpillSlotReload(*Entry.second, *TII, MFI) &&
-           MI.mayAlias(static_cast<AAResults *>(nullptr), *Entry.second,
-                       /*UseTBAA=*/false))) {
-        MBBKills.erase(Reg);
-        return true;
+    if (!MBBDefs.empty()) {
+      bool MIMayStore = MI.mayStore();
+      bool HasDefOrRegMask = false;
+      bool HasKill = false;
+      for (const MachineOperand &MO : MI.operands()) {
+        if (MO.isReg()) {
+          if (MO.isDef())
+            HasDefOrRegMask = true;
+          else if (MO.isKill())
+            HasKill = true;
+        } else if (MO.isRegMask()) {
+          HasDefOrRegMask = true;
+        }
       }
-      if (MI.findRegisterUseOperandIdx(Reg, TRI, true /*isKill*/) != -1)
-        // Keep track of all instructions that fully or partially kills Reg.
-        MBBKills[Reg].push_back(&MI);
-      return false;
-    });
+      if (HasDefOrRegMask || MIMayStore || HasKill) {
+        MBBDefs.remove_if([&](const auto &Entry) {
+          Register Reg = Entry.first;
+          if ((HasDefOrRegMask && MI.modifiesRegister(Reg, TRI)) ||
+              (MIMayStore && Entry.second.getInt() &&
+               MI.mayAlias(static_cast<AAResults *>(nullptr),
+                           *Entry.second.getPointer(),
+                           /*UseTBAA=*/false))) {
+            if (!MBBKills.empty())
+              MBBKills.erase(Reg);
+            return true;
+          }
+          if (HasKill &&
+              MI.findRegisterUseOperandIdx(Reg, TRI, true /*isKill*/) != -1)
+            // Keep track of all instructions that fully or partially kills Reg.
+            MBBKills[Reg].push_back(&MI);
+          return false;
+        });
+      }
+    }
 
     // Record this MI for potential later reuse.
     if (IsCandidate) {
       LLVM_DEBUG(dbgs() << "Found interesting instruction in "
                         << printMBBReference(*MBB) << ":  " << MI);
-      MBBDefs[DefedReg] = &MI;
+      MBBDefs[DefedReg] = DefInfo(&MI, IsReload);
       assert(!MBBKills.count(DefedReg) && "Should already have been removed.");
     }
   }
