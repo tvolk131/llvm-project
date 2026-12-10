@@ -155,6 +155,10 @@ protected:
   /// Getter for the cache of ephemeral values.
   function_ref<EphemeralValuesCache &(Function &)> GetEphValuesCache = nullptr;
 
+  /// True when a subclass overrides onInstructionAnalysisStart/Finish to track
+  /// per-instruction cost details (only enabled for debug comments).
+  bool TrackInstructionCost = false;
+
   /// Extension points for handling callsite features.
   // Called before a basic block was analyzed.
   virtual void onBlockStart(const BasicBlock *BB) {}
@@ -1094,6 +1098,7 @@ public:
                                  PrintInstructionComments),
         Writer(this) {
     AllowRecursiveCall = *Params.AllowRecursiveCall;
+    TrackInstructionCost = this->PrintInstructionComments;
   }
 
   /// Annotation Writer for instruction details
@@ -2636,6 +2641,8 @@ bool CallAnalyzer::visitInstruction(Instruction &I) {
 InlineResult
 CallAnalyzer::analyzeBlock(BasicBlock *BB,
                            const SmallPtrSetImpl<const Value *> &EphValues) {
+  const bool HasEphValues = !EphValues.empty();
+  const bool TrackCost = TrackInstructionCost;
   for (Instruction &I : *BB) {
     // FIXME: Currently, the number of instructions in a function regardless of
     // our ability to simplify them during inline to constants or dead code,
@@ -2644,11 +2651,11 @@ CallAnalyzer::analyzeBlock(BasicBlock *BB,
     // inlining due to sample profiling. Eventually, the number of unsimplified
     // instructions shouldn't factor into the cost computation, but until then,
     // hack around it here.
-    if (isa<PseudoProbeInst>(I))
+    if (I.getOpcode() == Instruction::Call && isa<PseudoProbeInst>(I))
       continue;
 
     // Skip ephemeral values.
-    if (EphValues.count(&I))
+    if (HasEphValues && EphValues.count(&I))
       continue;
 
     ++NumInstructions;
@@ -2660,14 +2667,16 @@ CallAnalyzer::analyzeBlock(BasicBlock *BB,
     // all of the per-instruction logic. The visit tree returns true if we
     // consumed the instruction in any way, and false if the instruction's base
     // cost should count against inlining.
-    onInstructionAnalysisStart(&I);
+    if (LLVM_UNLIKELY(TrackCost))
+      onInstructionAnalysisStart(&I);
 
     if (Base::visit(&I))
       ++NumInstructionsSimplified;
     else
       onMissedSimplification();
 
-    onInstructionAnalysisFinish(&I);
+    if (LLVM_UNLIKELY(TrackCost))
+      onInstructionAnalysisFinish(&I);
     using namespace ore;
     // If the visit this instruction detected an uninlinable pattern, abort.
     InlineResult IR = InlineResult::success();
