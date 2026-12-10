@@ -116,6 +116,10 @@ struct DomainValue {
 };
 
 class LLVM_ABI ExecutionDomainFixLegacy : public MachineFunctionPass {
+  const TargetRegisterInfo *CachedTRI = nullptr;
+  const TargetRegisterClass *CachedRC = nullptr;
+  std::vector<SmallVector<int, 1>> AliasMap;
+
 public:
   static char ID; // Pass identification, replacement for typeid
 
@@ -126,6 +130,8 @@ public:
     AU.addRequired<ReachingDefInfoWrapperPass>();
     MachineFunctionPass::getAnalysisUsage(AU);
   }
+
+  bool doFinalization(Module &) override;
 
   bool runOnMachineFunction(MachineFunction &MF) override;
 

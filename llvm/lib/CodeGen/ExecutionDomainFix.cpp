@@ -31,11 +31,12 @@ class ExecutionDomainFixImpl {
   MachineFunction *MF = nullptr;
   const TargetInstrInfo *TII = nullptr;
   const TargetRegisterInfo *TRI = nullptr;
-  std::vector<SmallVector<int, 1>> AliasMap;
+  const std::vector<SmallVector<int, 1>> *AliasMap = nullptr;
   /// Value currently in each register, or NULL when no value is being tracked.
   /// This counts as a DomainValue reference.
   using LiveRegsDVInfo = std::vector<DomainValue *>;
   LiveRegsDVInfo LiveRegs;
+  unsigned NumLiveRegs = 0;
   /// Keeps domain information for all registers. Note that this
   /// is different from the usual definition notion of liveness. The CPU
   /// doesn't care whether or not we consider a register killed.
@@ -43,10 +44,14 @@ class ExecutionDomainFixImpl {
   OutRegsInfoMap MBBOutRegsInfos;
 
   ReachingDefInfo *RDI = nullptr;
+  function_ref<ReachingDefInfo *()> GetRDIFn;
 
 public:
   bool runOnMachineFunction(MachineFunction &MF,
-                            function_ref<ReachingDefInfo *()> GetRDI);
+                            function_ref<ReachingDefInfo *()> GetRDI,
+                            const TargetRegisterInfo *&CachedTRI,
+                            const TargetRegisterClass *&CachedRC,
+                            std::vector<SmallVector<int, 1>> &CachedAliasMap);
 
 private:
   /// Translate TRI register number to a list of indices into our smaller tables
@@ -116,8 +121,8 @@ private:
 
 iterator_range<SmallVectorImpl<int>::const_iterator>
 ExecutionDomainFixImpl::regIndices(MCRegister Reg) const {
-  assert(Reg < AliasMap.size() && "Invalid register");
-  const auto &Entry = AliasMap[Reg.id()];
+  assert(Reg < AliasMap->size() && "Invalid register");
+  const auto &Entry = (*AliasMap)[Reg.id()];
   return make_range(Entry.begin(), Entry.end());
 }
 
@@ -172,8 +177,13 @@ void ExecutionDomainFixImpl::setLiveReg(int rx, DomainValue *dv) {
 
   if (LiveRegs[rx] == dv)
     return;
-  if (LiveRegs[rx])
+  if (LiveRegs[rx]) {
     release(LiveRegs[rx]);
+    if (!dv)
+      --NumLiveRegs;
+  } else if (dv) {
+    ++NumLiveRegs;
+  }
   LiveRegs[rx] = retain(dv);
 }
 
@@ -185,6 +195,7 @@ void ExecutionDomainFixImpl::kill(int rx) {
 
   release(LiveRegs[rx]);
   LiveRegs[rx] = nullptr;
+  --NumLiveRegs;
 }
 
 void ExecutionDomainFixImpl::force(int rx, unsigned domain) {
@@ -314,8 +325,14 @@ void ExecutionDomainFixImpl::leaveBasicBlock(
   for (DomainValue *OldLiveReg : MBBOutRegsInfos[MBBNumber]) {
     release(OldLiveReg);
   }
-  MBBOutRegsInfos[MBBNumber] = LiveRegs;
-  LiveRegs.clear();
+  if (NumLiveRegs == 0) {
+    MBBOutRegsInfos[MBBNumber].clear();
+    assert(llvm::all_of(LiveRegs, [](DomainValue *DV) { return !DV; }));
+  } else {
+    MBBOutRegsInfos[MBBNumber] = std::move(LiveRegs);
+    LiveRegs.clear();
+    NumLiveRegs = 0;
+  }
 }
 
 bool ExecutionDomainFixImpl::visitInstr(MachineInstr *MI) {
@@ -436,6 +453,8 @@ void ExecutionDomainFixImpl::visitSoftInstr(MachineInstr *mi, unsigned mask) {
     }
     // Sorted insertion.
     // Enables giving priority to the latest domains during merging.
+    if (!RDI)
+      RDI = GetRDIFn();
     const int Def = RDI->getReachingDef(mi, RC->getRegister(rx));
     auto I = partition_point(Regs, [&](int I) {
       return RDI->getReachingDef(mi, RC->getRegister(I)) <= Def;
@@ -498,19 +517,27 @@ void ExecutionDomainFixImpl::processBasicBlock(
   // based on clearance information. We need to make a second pass anyway,
   // and by then we'll have better information, so we can avoid doing the work
   // to try and break dependencies now.
+#ifndef NDEBUG
+  const bool DebugActive = DebugFlag && isCurrentDebugType(DEBUG_TYPE);
+#else
+  constexpr bool DebugActive = false;
+#endif
   for (MachineInstr &MI : *TraversedMBB.MBB) {
     if (!MI.isDebugInstr()) {
       bool Kill = false;
       if (TraversedMBB.PrimaryPass)
         Kill = visitInstr(&MI);
-      processDefs(&MI, Kill);
+      if ((Kill && NumLiveRegs != 0) || DebugActive)
+        processDefs(&MI, Kill);
     }
   }
   leaveBasicBlock(TraversedMBB);
 }
 
 bool ExecutionDomainFixImpl::runOnMachineFunction(
-    MachineFunction &mf, function_ref<ReachingDefInfo *()> GetRDI) {
+    MachineFunction &mf, function_ref<ReachingDefInfo *()> GetRDI,
+    const TargetRegisterInfo *&CachedTRI, const TargetRegisterClass *&CachedRC,
+    std::vector<SmallVector<int, 1>> &CachedAliasMap) {
   MF = &mf;
   TII = MF->getSubtarget().getInstrInfo();
   TRI = MF->getSubtarget().getRegisterInfo();
@@ -519,6 +546,7 @@ bool ExecutionDomainFixImpl::runOnMachineFunction(
          "getRegClassToMinimizeDomainCrossings in TRI must be implemented for "
          "targets using ExecutionDomainFix");
   LiveRegs.clear();
+  NumLiveRegs = 0;
 
   LLVM_DEBUG(dbgs() << "********** FIX EXECUTION DOMAIN: "
                     << TRI->getRegClassName(RC) << " **********\n");
@@ -536,18 +564,23 @@ bool ExecutionDomainFixImpl::runOnMachineFunction(
   if (!anyregs)
     return false;
 
-  RDI = GetRDI();
+  RDI = nullptr;
+  GetRDIFn = GetRDI;
 
-  // Initialize the AliasMap on the first use.
-  if (AliasMap.empty()) {
+  // Initialize the AliasMap on the first use for this (TRI, RC) pair.
+  if (CachedTRI != TRI || CachedRC != RC || CachedAliasMap.empty()) {
     // Given a PhysReg, AliasMap[PhysReg] returns a list of indices into RC and
     // therefore the LiveRegs array.
-    AliasMap.resize(TRI->getNumRegs());
+    CachedAliasMap.clear();
+    CachedAliasMap.resize(TRI->getNumRegs());
     for (unsigned i = 0, e = RC->getNumRegs(); i != e; ++i)
       for (MCRegAliasIterator AI(RC->getRegister(i), TRI, true); AI.isValid();
            ++AI)
-        AliasMap[(*AI).id()].push_back(i);
+        CachedAliasMap[(*AI).id()].push_back(i);
+    CachedTRI = TRI;
+    CachedRC = RC;
   }
+  AliasMap = &CachedAliasMap;
 
   // Initialize the MBBOutRegsInfos
   MBBOutRegsInfos.resize(mf.getNumBlockIDs());
@@ -557,6 +590,9 @@ bool ExecutionDomainFixImpl::runOnMachineFunction(
   LoopTraversal::TraversalOrder TraversedMBBOrder = Traversal.traverse(mf);
   for (const LoopTraversal::TraversedMBBInfo &TraversedMBB : TraversedMBBOrder)
     processBasicBlock(TraversedMBB);
+
+  LiveRegs.clear();
+  NumLiveRegs = 0;
 
   for (const LiveRegsDVInfo &OutLiveRegs : MBBOutRegsInfos)
     for (DomainValue *OutLiveReg : OutLiveRegs)
@@ -581,22 +617,34 @@ FunctionPass *llvm::createExecutionDomainFixLegacyPass() {
   return new ExecutionDomainFixLegacy();
 }
 
+bool ExecutionDomainFixLegacy::doFinalization(Module &) {
+  AliasMap.clear();
+  CachedTRI = nullptr;
+  CachedRC = nullptr;
+  return false;
+}
+
 bool ExecutionDomainFixLegacy::runOnMachineFunction(MachineFunction &MF) {
   if (skipFunction(MF.getFunction()))
     return false;
   ExecutionDomainFixImpl Impl;
-  return Impl.runOnMachineFunction(MF, [&]() {
-    return &getAnalysis<ReachingDefInfoWrapperPass>().getRDI();
-  });
+  return Impl.runOnMachineFunction(
+      MF,
+      [&]() { return &getAnalysis<ReachingDefInfoWrapperPass>().getRDI(); },
+      CachedTRI, CachedRC, AliasMap);
 }
 
 PreservedAnalyses
 ExecutionDomainFixPass::run(MachineFunction &MF,
                             MachineFunctionAnalysisManager &MFAM) {
   MFPropsModifier _(*this, MF);
+  const TargetRegisterInfo *CachedTRI = nullptr;
+  const TargetRegisterClass *CachedRC = nullptr;
+  std::vector<SmallVector<int, 1>> AliasMap;
   ExecutionDomainFixImpl Impl;
   bool Changed = Impl.runOnMachineFunction(
-      MF, [&]() { return &MFAM.getResult<ReachingDefAnalysis>(MF); });
+      MF, [&]() { return &MFAM.getResult<ReachingDefAnalysis>(MF); },
+      CachedTRI, CachedRC, AliasMap);
   if (!Changed)
     return PreservedAnalyses::all();
   return getMachineFunctionPassPreservedAnalyses().preserveSet<CFGAnalyses>();
