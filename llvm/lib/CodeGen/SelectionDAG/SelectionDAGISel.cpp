@@ -3264,8 +3264,10 @@ struct MatchScope {
   /// FailIndex - If this match fails, this is the index to continue with.
   unsigned FailIndex;
 
-  /// NodeStack - The node stack when the scope was formed.
-  SmallVector<SDValue, 4> NodeStack;
+  /// Range [NodeStackStart, NodeStackStart + NodeStackSize) in SavedNodeStacks
+  /// holding the node stack when the scope was formed.
+  unsigned NodeStackStart;
+  unsigned NodeStackSize;
 
   /// NumRecordedNodes - The number of recorded nodes when the scope was formed.
   unsigned NumRecordedNodes;
@@ -3288,14 +3290,14 @@ class MatchStateUpdater : public SelectionDAG::DAGUpdateListener
 {
   SDNode **NodeToMatch;
   SmallVectorImpl<std::pair<SDValue, SDNode *>> &RecordedNodes;
-  SmallVectorImpl<MatchScope> &MatchScopes;
+  SmallVectorImpl<SDValue> &SavedNodeStacks;
 
 public:
   MatchStateUpdater(SelectionDAG &DAG, SDNode **NodeToMatch,
                     SmallVectorImpl<std::pair<SDValue, SDNode *>> &RN,
-                    SmallVectorImpl<MatchScope> &MS)
+                    SmallVectorImpl<SDValue> &SNS)
       : SelectionDAG::DAGUpdateListener(DAG), NodeToMatch(NodeToMatch),
-        RecordedNodes(RN), MatchScopes(MS) {}
+        RecordedNodes(RN), SavedNodeStacks(SNS) {}
 
   void NodeDeleted(SDNode *N, SDNode *E) override {
     // Some early-returns here to avoid the search if we deleted the node or
@@ -3315,10 +3317,9 @@ public:
       if (I.first.getNode() == N)
         I.first.setNode(E);
 
-    for (auto &I : MatchScopes)
-      for (auto &J : I.NodeStack)
-        if (J.getNode() == N)
-          J.setNode(E);
+    for (auto &J : SavedNodeStacks)
+      if (J.getNode() == N)
+        J.setNode(E);
   }
 };
 
@@ -3425,6 +3426,7 @@ void SelectionDAGISel::SelectCodeCommon(SDNode *NodeToMatch,
   // MatchScopes - Scopes used when matching, if a match failure happens, this
   // indicates where to continue checking.
   SmallVector<MatchScope, 8> MatchScopes;
+  SmallVector<SDValue, 16> SavedNodeStacks;
 
   // RecordedNodes - This is the set of nodes that have been recorded by the
   // state machine.  The second value is the parent of the node, or null if the
@@ -3540,14 +3542,18 @@ void SelectionDAGISel::SelectCodeCommon(SDNode *NodeToMatch,
 
       // Push a MatchScope which indicates where to go if the first child fails
       // to match.
-      MatchScope &NewEntry = MatchScopes.emplace_back();
-      NewEntry.FailIndex = FailIndex;
-      NewEntry.NodeStack.append(NodeStack.begin(), NodeStack.end());
-      NewEntry.NumRecordedNodes = RecordedNodes.size();
-      NewEntry.NumMatchedMemRefs = MatchedMemRefs.size();
-      NewEntry.InputChain = InputChain;
-      NewEntry.InputGlue = InputGlue;
-      NewEntry.HasChainNodesMatched = !ChainNodesMatched.empty();
+      unsigned StackStart = SavedNodeStacks.size();
+      unsigned StackSize = NodeStack.size();
+      if (StackSize == 1)
+        SavedNodeStacks.push_back(NodeStack[0]);
+      else
+        SavedNodeStacks.append(NodeStack.begin(), NodeStack.end());
+      MatchScopes.push_back({static_cast<unsigned>(FailIndex), StackStart,
+                             StackSize,
+                             static_cast<unsigned>(RecordedNodes.size()),
+                             static_cast<unsigned>(MatchedMemRefs.size()),
+                             InputChain, InputGlue,
+                             !ChainNodesMatched.empty()});
       continue;
     }
     case OPC_RecordNode: {
@@ -3714,7 +3720,7 @@ void SelectionDAGISel::SelectCodeCommon(SDNode *NodeToMatch,
       // consistent.
       std::optional<MatchStateUpdater> MSU;
       if (ComplexPatternFuncMutatesDAG())
-        MSU.emplace(*CurDAG, &NodeToMatch, RecordedNodes, MatchScopes);
+        MSU.emplace(*CurDAG, &NodeToMatch, RecordedNodes, SavedNodeStacks);
 
       if (!CheckComplexPattern(NodeToMatch, RecordedNodes[RecNo].second,
                                RecordedNodes[RecNo].first, CPNum,
@@ -4558,8 +4564,15 @@ void SelectionDAGISel::SelectCodeCommon(SDNode *NodeToMatch,
       // formed.
       MatchScope &LastScope = MatchScopes.back();
       RecordedNodes.resize(LastScope.NumRecordedNodes);
-      NodeStack.assign(LastScope.NodeStack.begin(), LastScope.NodeStack.end());
-      N = NodeStack.back();
+      if (LastScope.NodeStackSize == 1) {
+        NodeStack.resize(1);
+        NodeStack[0] = SavedNodeStacks[LastScope.NodeStackStart];
+        N = NodeStack[0];
+      } else {
+        auto Begin = SavedNodeStacks.begin() + LastScope.NodeStackStart;
+        NodeStack.assign(Begin, Begin + LastScope.NodeStackSize);
+        N = NodeStack.back();
+      }
 
       if (LastScope.NumMatchedMemRefs != MatchedMemRefs.size())
         MatchedMemRefs.resize(LastScope.NumMatchedMemRefs);
@@ -4588,6 +4601,7 @@ void SelectionDAGISel::SelectCodeCommon(SDNode *NodeToMatch,
 
       // End of this scope, pop it and try the next child in the containing
       // scope.
+      SavedNodeStacks.truncate(LastScope.NodeStackStart);
       MatchScopes.pop_back();
     }
   }
