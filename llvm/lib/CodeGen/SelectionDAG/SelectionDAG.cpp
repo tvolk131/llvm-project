@@ -1758,7 +1758,8 @@ SDValue SelectionDAG::getConstant(const ConstantInt &Val, const SDLoc &DL,
                                   EVT VT, bool isT, bool isO) {
   assert(VT.isInteger() && "Cannot create FP integer constant!");
 
-  EVT EltVT = VT.getScalarType();
+  const bool IsVec = VT.isVector();
+  EVT EltVT = IsVec ? VT.getVectorElementType() : VT;
   const ConstantInt *Elt = &Val;
 
   // Vector splats are explicit within the DAG, with ConstantSDNode holding the
@@ -1770,8 +1771,8 @@ SDValue SelectionDAG::getConstant(const ConstantInt &Val, const SDLoc &DL,
   // needs to be promoted, for example v8i8 on ARM.  In this case, promote the
   // inserted value (the type does not need to match the vector element type).
   // Any extra bits introduced will be truncated away.
-  if (VT.isVector() && TLI->getTypeAction(*getContext(), EltVT) ==
-                           TargetLowering::TypePromoteInteger) {
+  if (IsVec && TLI->getTypeAction(*getContext(), EltVT) ==
+                   TargetLowering::TypePromoteInteger) {
     EltVT = TLI->getTypeToTransformTo(*getContext(), EltVT);
     APInt NewVal;
     if (TLI->isSExtCheaperThanZExt(VT.getScalarType(), EltVT))
@@ -1786,7 +1787,7 @@ SDValue SelectionDAG::getConstant(const ConstantInt &Val, const SDLoc &DL,
   // Then bitcast to the type requested.
   // Legalizing constants too early makes the DAGCombiner's job harder so we
   // only legalize if the DAG tells us we must produce legal types.
-  else if (NewNodesMustHaveLegalTypes && VT.isVector() &&
+  else if (IsVec && NewNodesMustHaveLegalTypes &&
            TLI->getTypeAction(*getContext(), EltVT) ==
                TargetLowering::TypeExpandInteger) {
     const APInt &NewVal = Elt->getValue();
@@ -1854,7 +1855,7 @@ SDValue SelectionDAG::getConstant(const ConstantInt &Val, const SDLoc &DL,
   FoldingSetInsertToken InsertToken;
   SDNode *N = nullptr;
   if ((N = lookupNode(ID, DL, InsertToken)))
-    if (!VT.isVector())
+    if (!IsVec)
       return SDValue(N, 0);
 
   if (!N) {
@@ -1867,7 +1868,7 @@ SDValue SelectionDAG::getConstant(const ConstantInt &Val, const SDLoc &DL,
   }
 
   SDValue Result(N, 0);
-  if (VT.isVector())
+  if (IsVec)
     Result = getSplat(VT, DL, Result);
   return Result;
 }
@@ -3412,6 +3413,8 @@ SelectionDAG::getValidMaximumShiftAmount(SDValue V, unsigned Depth) const {
 /// them in Known. For vectors, the known bits are those that are shared by
 /// every vector element.
 KnownBits SelectionDAG::computeKnownBits(SDValue Op, unsigned Depth) const {
+  if (auto *CN = dyn_cast<ConstantSDNode>(Op))
+    return KnownBits::makeConstant(CN->getAPIntValue());
   APInt DemandedElts = getDemandAllEltsMask(Op);
   return computeKnownBits(Op, DemandedElts, Depth);
 }
@@ -3421,13 +3424,12 @@ KnownBits SelectionDAG::computeKnownBits(SDValue Op, unsigned Depth) const {
 /// bits that are shared by the requested vector elements.
 KnownBits SelectionDAG::computeKnownBits(SDValue Op, const APInt &DemandedElts,
                                          unsigned Depth) const {
-  unsigned BitWidth = Op.getScalarValueSizeInBits();
+  if (auto *CN = dyn_cast<ConstantSDNode>(Op))
+    return KnownBits::makeConstant(CN->getAPIntValue());
 
-  KnownBits Known(BitWidth);   // Don't know anything.
-
-  if (auto OptAPInt = Op->bitcastToAPInt()) {
+  if (auto *CFPN = dyn_cast<ConstantFPSDNode>(Op)) {
     // We know all of the bits for a constant!
-    APInt V = *std::move(OptAPInt);
+    APInt V = CFPN->getValueAPF().bitcastToAPInt();
 
     // Swap the low-order and high-order double of a ppc_fp128 when casting to
     // i128, see #44482.
@@ -3443,13 +3445,15 @@ KnownBits SelectionDAG::computeKnownBits(SDValue Op, const APInt &DemandedElts,
     if (getDataLayout().isBigEndian() && Op.getValueType() == MVT::ppcf128)
       V = V.rotl(64);
 
-    return KnownBits::makeConstant(V);
+    return KnownBits::makeConstant(std::move(V));
   }
+
+  unsigned BitWidth = Op.getScalarValueSizeInBits();
+  KnownBits Known(BitWidth);   // Don't know anything.
 
   if (Depth >= MaxRecursionDepth)
     return Known;  // Limit search depth.
 
-  KnownBits Known2;
   unsigned NumElts = DemandedElts.getBitWidth();
   assert((!Op.getValueType().isScalableVector() || NumElts == 1) &&
          "DemandedElts for scalable vectors must be 1 to represent all lanes");
@@ -3459,6 +3463,8 @@ KnownBits SelectionDAG::computeKnownBits(SDValue Op, const APInt &DemandedElts,
 
   if (!DemandedElts)
     return Known;  // No demanded elts, better to assume we don't know anything.
+
+  KnownBits Known2;
 
   unsigned Opcode = Op.getOpcode();
   switch (Opcode) {
