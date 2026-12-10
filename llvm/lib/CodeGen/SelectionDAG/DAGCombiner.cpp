@@ -140,7 +140,7 @@ static const MDNode *getCommonMemCacheHint(const RangeT &Nodes) {
     /// This records all nodes attempted to be added to the worklist since we
     /// considered a new worklist entry. As we keep do not add duplicate nodes
     /// in the worklist, this is different from the tail of the worklist.
-    SmallSetVector<SDNode *, 32> PruningList;
+    SmallVector<SDNode *, 32> PruningList;
 
     /// Map from candidate StoreNode to the pair of RootNode and count.
     /// The count is used to track how many times we have seen the StoreNode
@@ -177,7 +177,10 @@ static const MDNode *getCommonMemCacheHint(const RangeT &Nodes) {
     void clearAddedDanglingWorklistEntries() {
       // Check any nodes added to the worklist to see if they are prunable.
       while (!PruningList.empty()) {
-        auto *N = PruningList.pop_back_val();
+        SDNode *N = PruningList.pop_back_val();
+        if (!N)
+          continue;
+        N->setInPruningList(false);
         if (N->use_empty())
           recursivelyDeleteUnusedNodes(N);
       }
@@ -217,7 +220,10 @@ static const MDNode *getCommonMemCacheHint(const RangeT &Nodes) {
 
     void ConsiderForPruning(SDNode *N) {
       // Mark this for potential pruning.
-      PruningList.insert(N);
+      if (!N->isInPruningList()) {
+        N->setInPruningList(true);
+        PruningList.push_back(N);
+      }
     }
 
     /// Add to the worklist making sure its instance is at the back (next to be
@@ -246,8 +252,14 @@ static const MDNode *getCommonMemCacheHint(const RangeT &Nodes) {
 
     /// Remove all instances of N from the worklist.
     void removeFromWorklist(SDNode *N) {
-      PruningList.remove(N);
-      StoreRootCountMap.erase(N);
+      if (N->isInPruningList()) {
+        N->setInPruningList(false);
+        auto It = llvm::find(PruningList, N);
+        if (It != PruningList.end())
+          *It = nullptr;
+      }
+      if (!StoreRootCountMap.empty())
+        StoreRootCountMap.erase(N);
 
       int WorklistIndex = N->getCombinerWorklistIndex();
       // If not in the worklist, the index might be -1 or -2 (was combined

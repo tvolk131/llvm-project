@@ -688,11 +688,16 @@ private:
   /// Return a pointer to the specified value type.
   LLVM_ABI static const EVT *getValueTypeList(MVT VT);
 
+  struct CombinerWorklistState {
+    /// Index in worklist of DAGCombiner, or negative if the node is not in
+    /// the worklist. -1 = not in worklist; -2 = not in worklist, but has
+    /// already been combined at least once.
+    int Index : 31;
+    /// Whether this node is currently queued in DAGCombiner's PruningList.
+    unsigned InPruningList : 1;
+  };
   union {
-    /// Index in worklist of DAGCombiner, or negative if the node is not in the
-    /// worklist. -1 = not in worklist; -2 = not in worklist, but has already
-    /// been combined at least once.
-    int CombinerWorklistIndex = -1;
+    CombinerWorklistState CombinerWorklist = {-1, 0};
     /// Visited state in ScheduleDAGSDNodes::BuildSchedUnits.
     bool SchedulerWorklistVisited;
   };
@@ -798,10 +803,18 @@ public:
   void setNodeId(int Id) { NodeId = Id; }
 
   /// Get worklist index for DAGCombiner
-  int getCombinerWorklistIndex() const { return CombinerWorklistIndex; }
+  int getCombinerWorklistIndex() const { return CombinerWorklist.Index; }
 
   /// Set worklist index for DAGCombiner
-  void setCombinerWorklistIndex(int Index) { CombinerWorklistIndex = Index; }
+  void setCombinerWorklistIndex(int Index) { CombinerWorklist.Index = Index; }
+
+  /// Get whether this node is in DAGCombiner's PruningList.
+  bool isInPruningList() const { return CombinerWorklist.InPruningList; }
+
+  /// Set whether this node is in DAGCombiner's PruningList.
+  void setInPruningList(bool InList) {
+    CombinerWorklist.InPruningList = InList;
+  }
 
   /// Get visited state for ScheduleDAGSDNodes::BuildSchedUnits.
   bool getSchedulerWorklistVisited() const { return SchedulerWorklistVisited; }
