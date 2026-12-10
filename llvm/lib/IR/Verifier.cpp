@@ -156,7 +156,7 @@ class Verifier : public InstVisitor<Verifier>, VerifierSupport {
   ///
   /// This allows us to do efficient dominance checks for the case when an
   /// instruction has an operand that is an instruction in the same block.
-  SmallPtrSet<Instruction *, 16> InstsInThisBlock;
+  SmallPtrSet<Instruction *, 32> InstsInThisBlock;
 
   /// Keep track of the metadata nodes that have been checked already.
   SmallPtrSet<const Metadata *, 32> MDNodes;
@@ -687,13 +687,7 @@ void Verifier::visitGlobalValue(const GlobalValue &GV) {
 
   // Constant::removeDeadConstantUsers skips the use-list walk for globals
   // that are not marked as possibly having constant users.
-  if (!GV.mayHaveConstantUsers())
-    for (const User *U : GV.materialized_users())
-      Check(!isa<Constant>(U) || isa<GlobalValue>(U),
-            "Global is used by a constant but is not marked as possibly having "
-            "constant users",
-            &GV, U);
-
+  const bool CheckNoConstUsers = !GV.mayHaveConstantUsers();
   if (GlobalValueVisited.insert(&GV).second) {
     SmallVector<const Value *, 8> WorkList;
     auto EnqueueUser = [&](const Value *V) {
@@ -708,8 +702,14 @@ void Verifier::visitGlobalValue(const GlobalValue &GV) {
       }
       WorkList.push_back(V);
     };
-    for (const Value *U : GV.materialized_users())
+    for (const User *U : GV.materialized_users()) {
+      if (CheckNoConstUsers)
+        Check(!isa<Constant>(U) || isa<GlobalValue>(U),
+              "Global is used by a constant but is not marked as possibly "
+              "having constant users",
+              &GV, U);
       EnqueueUser(U);
+    }
     while (!WorkList.empty()) {
       const Value *Cur = WorkList.pop_back_val();
       if (!GlobalValueVisited.insert(Cur).second)
@@ -732,6 +732,12 @@ void Verifier::visitGlobalValue(const GlobalValue &GV) {
       for (const Value *U : Cur->materialized_users())
         EnqueueUser(U);
     }
+  } else if (CheckNoConstUsers) {
+    for (const User *U : GV.materialized_users())
+      Check(!isa<Constant>(U) || isa<GlobalValue>(U),
+            "Global is used by a constant but is not marked as possibly having "
+            "constant users",
+            &GV, U);
   }
 }
 
@@ -3168,6 +3174,8 @@ void Verifier::visitConstantExprsRecursively(const Constant *EntryC) {
     for (const Use &U : C->operands()) {
       const auto *OpC = dyn_cast<Constant>(U);
       if (!OpC)
+        continue;
+      if (OpC->getNumOperands() == 0 && !isa<GlobalValue>(OpC))
         continue;
       if (!ConstantExprVisited.insert(OpC).second)
         continue;
@@ -5751,7 +5759,8 @@ void Verifier::verifyDominatesUse(Instruction &I, unsigned i) {
   // FIXME: If this operand is a MetadataAsValue (wrapping a LocalAsMetadata)
   // wrapping an SSA value, assert that we've already encountered it.  See
   // related FIXME in Mapper::mapLocalAsMetadata in ValueMapper.cpp.
-  if (!isa<PHINode>(I) && InstsInThisBlock.count(Op))
+  if (!isa<PHINode>(I) && Op->getParent() == I.getParent() &&
+      InstsInThisBlock.count(Op))
     return;
 
   const Use &U = I.getOperandUse(i);
@@ -6218,19 +6227,24 @@ void Verifier::visitInstruction(Instruction &I) {
 
   // Check in a single pass over uses that non-PHI nodes are not
   // self-referential and that all uses are instructions embedded in a block.
+  const bool IsNonPHI = !isa<PHINode>(I);
+  bool UsedLaterInSameBlock = false;
   if (!I.use_empty()) {
-    bool IsNonPHI = !isa<PHINode>(I);
+    const Instruction *NextInst = I.getNextNode();
     for (Use &U : I.uses()) {
       User *Usr = U.getUser();
       if (IsNonPHI && Usr == (User *)&I)
         Check(!DT.isReachableFromEntry(BB),
               "Only PHI nodes may reference their own value!", &I);
-      if (auto *Used = dyn_cast<Instruction>(Usr))
-        Check(Used->getParent() != nullptr,
+      if (auto *Used = dyn_cast<Instruction>(Usr)) {
+        BasicBlock *UsedBB = Used->getParent();
+        Check(UsedBB != nullptr,
               "Instruction referencing"
               " instruction not embedded in a basic block!",
               &I, Used);
-      else {
+        if (UsedBB == BB && Used != NextInst && !isa<PHINode>(Used))
+          UsedLaterInSameBlock = true;
+      } else {
         CheckFailed("Use of instruction is not an instruction!", U);
         return;
       }
@@ -6241,6 +6255,7 @@ void Verifier::visitInstruction(Instruction &I) {
   // call.
   const auto *CBI = dyn_cast<CallBase>(&I);
   Function *CurFn = BB->getParent();
+  const Instruction *PrevInst = IsNonPHI ? I.getPrevNode() : nullptr;
 
   for (unsigned i = 0, e = I.getNumOperands(); i != e; ++i) {
     Value *Op = I.getOperand(i);
@@ -6252,73 +6267,85 @@ void Verifier::visitInstruction(Instruction &I) {
       Check(false, "Instruction operands must be first-class values!", &I);
     }
 
-    if (auto *F = dyn_cast<Function>(Op)) {
-      // This code checks whether the function is used as the operand of a
-      // clang_arc_attachedcall operand bundle.
-      auto IsAttachedCallOperand = [](Function *F, const CallBase *CBI,
-                                      int Idx) {
-        return CBI && CBI->isOperandBundleOfType(
-                          LLVMContext::OB_clang_arc_attachedcall, Idx);
-      };
+    if (auto *OpInst = dyn_cast<Instruction>(Op)) {
+      if (OpInst->getParent() == BB) {
+        if (!IsNonPHI ||
+            (OpInst != PrevInst && !InstsInThisBlock.count(OpInst)))
+          verifyDominatesUse(I, i);
+      } else {
+        Check(OpInst->getFunction() == CurFn,
+              "Referring to an instruction in another function!", &I);
+        verifyDominatesUse(I, i);
+      }
+    } else if (auto *C = dyn_cast<Constant>(Op)) {
+      if (isa<ConstantData>(C))
+        continue;
+      if (auto *F = dyn_cast<Function>(C)) {
+        // This code checks whether the function is used as the operand of a
+        // clang_arc_attachedcall operand bundle.
+        auto IsAttachedCallOperand = [](Function *F, const CallBase *CBI,
+                                        int Idx) {
+          return CBI && CBI->isOperandBundleOfType(
+                            LLVMContext::OB_clang_arc_attachedcall, Idx);
+        };
 
-      // Check to make sure that the "address of" an intrinsic function is never
-      // taken. Ignore cases where the address of the intrinsic function is used
-      // as the argument of operand bundle "clang.arc.attachedcall" as those
-      // cases are handled in verifyAttachedCallBundle.
-      Check((!F->isIntrinsic() ||
-             (CBI && &CBI->getCalledOperandUse() == &I.getOperandUse(i)) ||
-             IsAttachedCallOperand(F, CBI, i)),
-            "Cannot take the address of an intrinsic!", &I);
-      Check(!F->isIntrinsic() || isa<CallInst>(I) || isa<CallBrInst>(I) ||
-                F->getIntrinsicID() == Intrinsic::donothing ||
-                F->getIntrinsicID() == Intrinsic::seh_try_begin ||
-                F->getIntrinsicID() == Intrinsic::seh_try_end ||
-                F->getIntrinsicID() == Intrinsic::seh_scope_begin ||
-                F->getIntrinsicID() == Intrinsic::seh_scope_end ||
-                F->getIntrinsicID() == Intrinsic::coro_resume ||
-                F->getIntrinsicID() == Intrinsic::coro_destroy ||
-                F->getIntrinsicID() == Intrinsic::coro_await_suspend_void ||
-                F->getIntrinsicID() == Intrinsic::coro_await_suspend_bool ||
-                F->getIntrinsicID() == Intrinsic::coro_await_suspend_handle ||
-                F->getIntrinsicID() ==
-                    Intrinsic::experimental_patchpoint_void ||
-                F->getIntrinsicID() == Intrinsic::experimental_patchpoint ||
-                F->getIntrinsicID() == Intrinsic::fake_use ||
-                F->getIntrinsicID() == Intrinsic::experimental_gc_statepoint ||
-                F->getIntrinsicID() == Intrinsic::wasm_throw ||
-                F->getIntrinsicID() == Intrinsic::wasm_rethrow ||
-                F->getIntrinsicID() == Intrinsic::bpf_unwind_exit ||
-                IsAttachedCallOperand(F, CBI, i),
-            "Cannot invoke an intrinsic other than donothing, patchpoint, "
-            "statepoint, coro_resume, coro_destroy, clang.arc.attachedcall, "
-            "wasm.(re)throw or bpf.unwind.exit",
-            &I);
-      Check(F->getParent() == &M, "Referencing function in another module!", &I,
-            &M, F, F->getParent());
-    } else if (auto *OpBB = dyn_cast<BasicBlock>(Op)) {
-      Check(OpBB->getParent() == CurFn,
-            "Referring to a basic block in another function!", &I);
+        // Check to make sure that the "address of" an intrinsic function is
+        // never taken. Ignore cases where the address of the intrinsic function
+        // is used as the argument of operand bundle "clang.arc.attachedcall" as
+        // those cases are handled in verifyAttachedCallBundle.
+        Check((!F->isIntrinsic() ||
+               (CBI && &CBI->getCalledOperandUse() == &I.getOperandUse(i)) ||
+               IsAttachedCallOperand(F, CBI, i)),
+              "Cannot take the address of an intrinsic!", &I);
+        Check(!F->isIntrinsic() || isa<CallInst>(I) || isa<CallBrInst>(I) ||
+                  F->getIntrinsicID() == Intrinsic::donothing ||
+                  F->getIntrinsicID() == Intrinsic::seh_try_begin ||
+                  F->getIntrinsicID() == Intrinsic::seh_try_end ||
+                  F->getIntrinsicID() == Intrinsic::seh_scope_begin ||
+                  F->getIntrinsicID() == Intrinsic::seh_scope_end ||
+                  F->getIntrinsicID() == Intrinsic::coro_resume ||
+                  F->getIntrinsicID() == Intrinsic::coro_destroy ||
+                  F->getIntrinsicID() == Intrinsic::coro_await_suspend_void ||
+                  F->getIntrinsicID() == Intrinsic::coro_await_suspend_bool ||
+                  F->getIntrinsicID() == Intrinsic::coro_await_suspend_handle ||
+                  F->getIntrinsicID() ==
+                      Intrinsic::experimental_patchpoint_void ||
+                  F->getIntrinsicID() == Intrinsic::experimental_patchpoint ||
+                  F->getIntrinsicID() == Intrinsic::fake_use ||
+                  F->getIntrinsicID() ==
+                      Intrinsic::experimental_gc_statepoint ||
+                  F->getIntrinsicID() == Intrinsic::wasm_throw ||
+                  F->getIntrinsicID() == Intrinsic::wasm_rethrow ||
+                  F->getIntrinsicID() == Intrinsic::bpf_unwind_exit ||
+                  IsAttachedCallOperand(F, CBI, i),
+              "Cannot invoke an intrinsic other than donothing, patchpoint, "
+              "statepoint, coro_resume, coro_destroy, clang.arc.attachedcall, "
+              "wasm.(re)throw or bpf.unwind.exit",
+              &I);
+        Check(F->getParent() == &M, "Referencing function in another module!",
+              &I, &M, F, F->getParent());
+      } else if (auto *GV = dyn_cast<GlobalValue>(C)) {
+        Check(GV->getParent() == &M, "Referencing global in another module!",
+              &I, &M, GV, GV->getParent());
+      } else if (C->getNumOperands() != 0) {
+        visitConstantExprsRecursively(C);
+      }
     } else if (auto *OpArg = dyn_cast<Argument>(Op)) {
       Check(OpArg->getParent() == CurFn,
             "Referring to an argument in another function!", &I);
-    } else if (auto *GV = dyn_cast<GlobalValue>(Op)) {
-      Check(GV->getParent() == &M, "Referencing global in another module!", &I,
-            &M, GV, GV->getParent());
-    } else if (auto *OpInst = dyn_cast<Instruction>(Op)) {
-      Check(OpInst->getFunction() == CurFn,
-            "Referring to an instruction in another function!", &I);
-      verifyDominatesUse(I, i);
+    } else if (auto *OpBB = dyn_cast<BasicBlock>(Op)) {
+      Check(OpBB->getParent() == CurFn,
+            "Referring to a basic block in another function!", &I);
     } else if (isa<InlineAsm>(Op)) {
       Check(CBI && &CBI->getCalledOperandUse() == &I.getOperandUse(i),
             "Cannot take the address of an inline asm!", &I);
-    } else if (auto *C = dyn_cast<Constant>(I.getOperand(i))) {
-      visitConstantExprsRecursively(C);
     }
   }
 
   SmallVector<std::pair<unsigned, MDNode *>, 4> MDs;
-  I.getAllMetadataOtherThanDebugLoc(MDs);
-  for (auto [Kind, MD] : MDs) {
+  if (I.hasMetadataOtherThanDebugLoc()) {
+    I.getAllMetadataOtherThanDebugLoc(MDs);
+    for (auto [Kind, MD] : MDs) {
     switch (Kind) {
     case LLVMContext::MD_fpmath:
       Check(FPMathOperator::isSupportedFloatingPointType(I.getType()),
@@ -6470,6 +6497,7 @@ void Verifier::visitInstruction(Instruction &I) {
       }
       break;
     }
+    }
   }
 
   if (MDNode *N = I.getDebugLoc().getAsMDNode()) {
@@ -6493,7 +6521,8 @@ void Verifier::visitInstruction(Instruction &I) {
     visitMDNode(*MD, AllowLocs);
   }
 
-  InstsInThisBlock.insert(&I);
+  if (UsedLaterInSameBlock)
+    InstsInThisBlock.insert(&I);
 }
 
 /// Allow intrinsics to be verified in different ways.
