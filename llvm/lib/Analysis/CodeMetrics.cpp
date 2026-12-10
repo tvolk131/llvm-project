@@ -71,10 +71,14 @@ static void completeEphemeralValues(SmallPtrSetImpl<const Value *> &Visited,
 void CodeMetrics::collectEphemeralValues(
     const Loop *L, AssumptionCache *AC,
     SmallPtrSetImpl<const Value *> &EphValues) {
+  auto Assumptions = AC->assumptions();
+  if (Assumptions.empty())
+    return;
+
   SmallPtrSet<const Value *, 32> Visited;
   SmallVector<const Value *, 16> Worklist;
 
-  for (auto &AssumeVH : AC->assumptions()) {
+  for (auto &AssumeVH : Assumptions) {
     if (!AssumeVH)
       continue;
     Instruction *I = cast<Instruction>(AssumeVH);
@@ -89,16 +93,21 @@ void CodeMetrics::collectEphemeralValues(
       appendSpeculatableOperands(I, Visited, Worklist);
   }
 
-  completeEphemeralValues(Visited, Worklist, EphValues);
+  if (!Worklist.empty())
+    completeEphemeralValues(Visited, Worklist, EphValues);
 }
 
 void CodeMetrics::collectEphemeralValues(
     const Function *F, AssumptionCache *AC,
     SmallPtrSetImpl<const Value *> &EphValues) {
+  auto Assumptions = AC->assumptions();
+  if (Assumptions.empty())
+    return;
+
   SmallPtrSet<const Value *, 32> Visited;
   SmallVector<const Value *, 16> Worklist;
 
-  for (auto &AssumeVH : AC->assumptions()) {
+  for (auto &AssumeVH : Assumptions) {
     if (!AssumeVH)
       continue;
     Instruction *I = cast<Instruction>(AssumeVH);
@@ -109,7 +118,8 @@ void CodeMetrics::collectEphemeralValues(
       appendSpeculatableOperands(I, Visited, Worklist);
   }
 
-  completeEphemeralValues(Visited, Worklist, EphValues);
+  if (!Worklist.empty())
+    completeEphemeralValues(Visited, Worklist, EphValues);
 }
 
 static bool extendsConvergenceOutsideLoop(const Instruction &I, const Loop *L) {
@@ -131,9 +141,10 @@ void CodeMetrics::analyzeBasicBlock(
     const SmallPtrSetImpl<const Value *> &EphValues, bool PrepareForLTO,
     const Loop *L) {
   InstructionCost NumInstsBeforeThisBB = NumInsts;
+  const bool HasEphValues = !EphValues.empty();
   for (const Instruction &I : *BB) {
     // Skip ephemeral values.
-    if (EphValues.count(&I))
+    if (HasEphValues && EphValues.count(&I))
       continue;
 
     // Special handling for calls.

@@ -134,32 +134,32 @@ static bool IVUseShouldUsePostIncValue(Instruction *User, Value *Operand,
 /// add its users to the IVUsesByStride set and return true.  Otherwise, return
 /// false.
 bool IVUsers::AddUsersIfInteresting(Instruction *I) {
-  const DataLayout &DL = I->getDataLayout();
-
   // Add this IV user to the Processed set before returning false to ensure that
   // all IV users are members of the set. See IVUsers::isIVUserOrOperand.
   if (!Processed.insert(I).second)
     return true;    // Instruction already handled.
 
-  if (!SE->isSCEVable(I->getType()))
+  Type *Ty = I->getType();
+  if (!SE->isSCEVable(Ty))
     return false;   // Void and FP expressions cannot be reduced.
-
-  // IVUsers is used by LSR which assumes that all SCEV expressions are safe to
-  // pass to SCEVExpander. Expressions are not safe to expand if they represent
-  // operations that are not safe to speculate, namely integer division.
-  if (!isa<PHINode>(I) && !isSafeToSpeculativelyExecute(I))
-    return false;
 
   // LSR is not APInt clean, do not touch integers bigger than 64-bits.
   // Also avoid creating IVs of non-native types. For example, we don't want a
   // 64-bit IV in 32-bit code just because the loop has one 64-bit cast.
-  uint64_t Width = SE->getTypeSizeInBits(I->getType());
+  const DataLayout &DL = I->getDataLayout();
+  uint64_t Width = SE->getTypeSizeInBits(Ty);
   if (Width > 64 || !DL.isLegalInteger(Width))
     return false;
 
   // Don't attempt to promote ephemeral values to indvars. They will be removed
   // later anyway.
-  if (EphValues.count(I))
+  if (!EphValues.empty() && EphValues.count(I))
+    return false;
+
+  // IVUsers is used by LSR which assumes that all SCEV expressions are safe to
+  // pass to SCEVExpander. Expressions are not safe to expand if they represent
+  // operations that are not safe to speculate, namely integer division.
+  if (!isa<PHINode>(I) && !isSafeToSpeculativelyExecute(I))
     return false;
 
   // Get the symbolic expression for this instruction.
@@ -171,8 +171,9 @@ bool IVUsers::AddUsersIfInteresting(Instruction *I) {
     return false;
 
   SmallPtrSet<Instruction *, 4> UniqueUsers;
+  const bool CheckUnique = !I->hasOneUse();
   for (Instruction *User : I->users()) {
-    if (!UniqueUsers.insert(User).second)
+    if (CheckUnique && !UniqueUsers.insert(User).second)
       continue;
 
     // Do not infinitely recurse on PHI nodes.
@@ -250,6 +251,10 @@ IVStrideUse &IVUsers::AddUser(Instruction *User, Value *Operand) {
 IVUsers::IVUsers(Loop *L, AssumptionCache *AC, LoopInfo *LI, DominatorTree *DT,
                  ScalarEvolution *SE)
     : L(L), AC(AC), LI(LI), DT(DT), SE(SE) {
+  BasicBlock::iterator I = L->getHeader()->begin();
+  if (!isa<PHINode>(I))
+    return;
+
   // Collect ephemeral values so that AddUsersIfInteresting skips them.
   EphValues.clear();
   CodeMetrics::collectEphemeralValues(L, AC, EphValues);
@@ -257,7 +262,7 @@ IVUsers::IVUsers(Loop *L, AssumptionCache *AC, LoopInfo *LI, DominatorTree *DT,
   // Find all uses of induction variables in this loop, and categorize
   // them by stride.  Start by finding all of the PHI nodes in the header for
   // this loop.  If they are induction variables, inspect their uses.
-  for (BasicBlock::iterator I = L->getHeader()->begin(); isa<PHINode>(I); ++I)
+  for (; isa<PHINode>(I); ++I)
     (void)AddUsersIfInteresting(&*I);
 }
 
