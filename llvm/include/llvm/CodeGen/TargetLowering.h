@@ -4259,6 +4259,10 @@ public:
   // enabled globally.
   virtual bool useTopologicalSorting() const { return false; }
 
+  /// Return true if the target tracks SDNode divergence (e.g. overrides
+  /// isSDNodeSourceOfDivergence or isSDNodeAlwaysUniform).
+  virtual bool hasSDNodeDivergence() const { return false; }
+
   virtual bool isSDNodeSourceOfDivergence(const SDNode *N,
                                           FunctionLoweringInfo *FLI,
                                           UniformityInfo *UA) const {

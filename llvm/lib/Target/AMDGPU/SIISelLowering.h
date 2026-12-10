@@ -610,6 +610,7 @@ public:
                                         Register R,
                                         const MachineRegisterInfo &MRI,
                                         unsigned Depth = 0) const override;
+  bool hasSDNodeDivergence() const override { return true; }
   bool isSDNodeSourceOfDivergence(const SDNode *N, FunctionLoweringInfo *FLI,
                                   UniformityInfo *UA) const override;
 
