@@ -1227,6 +1227,16 @@ void ValueHandleBase::ValueIsDeleted(Value *V) {
   ValueHandleBase *Entry = pImpl->ValueHandles[V].get();
   assert(Entry && "Value bit set but no entries exist");
 
+  // Fast path: a single non-callback handle can be cleared directly without
+  // linking and unlinking a temporary Iterator ValueHandleBase.
+  if (!Entry->Next) {
+    HandleBaseKind K = Entry->getKind();
+    if (K == Weak || K == WeakTracking) {
+      Entry->operator=(nullptr);
+      return;
+    }
+  }
+
   // We use a local ValueHandleBase as an iterator so that ValueHandles can add
   // and remove themselves from the list without breaking our iteration.  This
   // is not really an AssertingVH; we just have to give ValueHandleBase a kind.
@@ -1283,6 +1293,18 @@ void ValueHandleBase::ValueIsRAUWd(Value *Old, Value *New) {
   ValueHandleBase *Entry = pImpl->ValueHandles[Old].get();
 
   assert(Entry && "Value bit set but no entries exist");
+
+  // Fast path: a single non-callback handle does not need a temporary Iterator
+  // ValueHandleBase.
+  if (!Entry->Next) {
+    HandleBaseKind K = Entry->getKind();
+    if (K == WeakTracking) {
+      Entry->operator=(New);
+      return;
+    }
+    if (K == Assert || K == Weak)
+      return;
+  }
 
   // We use a local ValueHandleBase as an iterator so that
   // ValueHandles can add and remove themselves from the list without
