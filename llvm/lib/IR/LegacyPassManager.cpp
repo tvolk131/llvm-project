@@ -905,25 +905,15 @@ void PMDataManager::removeNotPreservedAnalysis(Pass *P) {
     return;
 
   const AnalysisUsage::VectorType &PreservedSet = AnUsage->getPreservedSet();
-  SmallVector<DenseMap<AnalysisID, Pass *> *, 8> Maps = {&AvailableAnalysis};
-  // Check inherited analysis also. If P is not preserving analysis
-  // provided by parent manager then remove it here.
-  for (DenseMap<AnalysisID, Pass *> *IA : InheritedAnalysis)
-    if (IA)
-      Maps.push_back(IA);
-  // Prune every map from a single remove_if call site. The instantiated
-  // DenseMap::remove_if is a local function; sharing it across more than one
-  // call site makes the inliner emit it out of line, which adds a call in this
-  // hot per-pass path. A single call site keeps it inlined here.
-  for (DenseMap<AnalysisID, Pass *> *M : Maps) {
+  auto PruneMap = [&](DenseMap<AnalysisID, Pass *> *M) {
     // These maps are usually empty here, but a DenseMap keeps its grown bucket
     // array after the entries are erased, so remove_if would still scan all
     // those empty buckets. Skip it.
-    if (M->empty())
-      continue;
+    if (!M || M->empty())
+      return;
     M->remove_if([&](const auto &Entry) {
       if (Entry.second->getAsImmutablePass() != nullptr ||
-          is_contained(PreservedSet, Entry.first))
+          (!PreservedSet.empty() && is_contained(PreservedSet, Entry.first)))
         return false;
       // Remove this analysis
       if (PassDebugging >= Details) {
@@ -933,7 +923,12 @@ void PMDataManager::removeNotPreservedAnalysis(Pass *P) {
       }
       return true;
     });
-  }
+  };
+  PruneMap(&AvailableAnalysis);
+  // Check inherited analysis also. If P is not preserving analysis
+  // provided by parent manager then remove it here.
+  for (DenseMap<AnalysisID, Pass *> *IA : InheritedAnalysis)
+    PruneMap(IA);
 }
 
 /// Remove analysis passes that are not used any longer
@@ -1454,9 +1449,35 @@ bool FPPassManager::runOnFunction(Function &F) {
     verifyPreservedAnalysis(FP);
     if (LocalChanged)
       removeNotPreservedAnalysis(FP);
-    recordAvailableAnalysis(FP);
-    removeDeadPasses(FP, Name, ON_FUNCTION_MSG);
+
+    // Fast path: once construction-time AvailableAnalysis entries have been
+    // flushed by an initial pass over this schedule, if FP is its own sole last
+    // user we can skip inserting FP into AvailableAnalysis only to erase it
+    // immediately in freePass().
+    SmallVector<Pass *, 12> DeadPasses;
+    if (TPM)
+      TPM->collectLastUses(DeadPasses, FP);
+    if (FlushedPassCount == getNumContainedPasses() &&
+        DeadPasses.size() == 1 && DeadPasses[0] == FP &&
+        PassDebugging < Details) {
+      dumpPassInfo(FP, FREEING_MSG, ON_FUNCTION_MSG, Name);
+      PassManagerPrettyStackEntry X(FP);
+      TimeRegion PassTimer(getPassTimer(FP));
+      FP->releaseMemory();
+    } else {
+      recordAvailableAnalysis(FP);
+      if (TPM) {
+        if (PassDebugging >= Details && !DeadPasses.empty()) {
+          dbgs() << " -*- '" << FP->getPassName();
+          dbgs() << "' is the last user of following pass instances.";
+          dbgs() << " Free these instances\n";
+        }
+        for (Pass *DeadP : DeadPasses)
+          freePass(DeadP, Name, ON_FUNCTION_MSG);
+      }
+    }
   }
+  FlushedPassCount = getNumContainedPasses();
 
   return Changed;
 }

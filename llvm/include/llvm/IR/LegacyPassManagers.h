@@ -506,6 +506,11 @@ public:
   PassManagerType getPassManagerType() const override {
     return PMT_FunctionPassManager;
   }
+
+private:
+  /// Number of contained passes after the last completed runOnFunction(), used
+  /// to ensure construction-time AvailableAnalysis entries are flushed once.
+  size_t FlushedPassCount = 0;
 };
 }
 
