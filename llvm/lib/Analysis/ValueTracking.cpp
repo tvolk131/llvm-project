@@ -745,17 +745,15 @@ bool llvm::isValidAssumeForContext(const Instruction *Inv,
     return AllowEphemerals || !isEphemeralValueOf(Inv, CtxI);
   }
 
-  // Inv and CtxI are in different blocks.
-  if (DT) {
-    if (DT->dominates(Inv, CtxI))
-      return true;
-  } else if (Inv->getParent() == CtxI->getParent()->getSinglePredecessor() ||
-             Inv->getParent()->isEntryBlock()) {
-    // We don't have a DT, but this trivially dominates.
-    return true;
-  }
+  // In different blocks only terminators need edge-sensitive dominance.
+  if (DT)
+    return Inv->isTerminator()
+               ? DT->dominates(Inv, CtxI)
+               : DT->dominates(Inv->getParent(), CtxI->getParent());
 
-  return false;
+  // Without a dominator tree, check for trivial dominance.
+  return Inv->getParent() == CtxI->getParent()->getSinglePredecessor() ||
+         Inv->getParent()->isEntryBlock();
 }
 
 static bool hasNoFreeInRange(BasicBlock::const_iterator Begin,

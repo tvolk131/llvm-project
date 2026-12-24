@@ -700,6 +700,25 @@ TEST(ValueTracking, GuaranteedToTransferExecutionToSuccessor) {
   }
 }
 
+TEST_F(ValueTrackingTest, AssumeContextAcrossInvokeEdges) {
+  parseAssembly(R"(
+    declare i32 @callee()
+    declare i32 @personality(...)
+    define i32 @test() personality ptr @personality {
+      %A = invoke i32 @callee() to label %normal unwind label %unwind
+    normal:
+      %CtxI = add i32 %A, 1
+      ret i32 %CtxI
+    unwind:
+      %CtxI2 = landingpad { ptr, i32 } cleanup
+      resume { ptr, i32 } %CtxI2
+    }
+  )");
+  DominatorTree DT(*F);
+  EXPECT_TRUE(isValidAssumeForContext(A, CtxI, &DT));
+  EXPECT_FALSE(isValidAssumeForContext(A, CtxI2, &DT));
+}
+
 TEST_F(ValueTrackingTest, ComputeNumSignBits_PR32045) {
   parseAssembly(
       "define i32 @test(i32 %a) {\n"
