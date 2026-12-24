@@ -1229,6 +1229,12 @@ void llvm::computeKnownBitsFromContext(const Value *V, KnownBits &Known,
     if (!Cmp)
       continue;
 
+    // computeKnownBitsFromICmpCond needs a constant RHS unless a trunc nuw
+    // of V provides high zeros on its own.
+    if (!isa<Constant>(Cmp->getOperand(1)) &&
+        !match(Cmp->getOperand(0), m_NUWTrunc(m_Specific(V))))
+      continue;
+
     if (!isValidAssumeForContext(I, Q))
       continue;
 

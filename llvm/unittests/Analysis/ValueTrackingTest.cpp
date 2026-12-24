@@ -1502,6 +1502,29 @@ TEST_F(ValueTrackingTest, MatchBinaryIntrinsicRecurrenceNegativeFSHR) {
   EXPECT_FALSE(matchSimpleBinaryIntrinsicRecurrence(II, PN, Init, OtherOp));
 }
 
+TEST_F(ComputeKnownBitsTest, AssumeTruncNonConstantRHS) {
+  parseAssembly(R"(
+    declare void @llvm.assume(i1)
+    define void @test(i32 %x, i32 %y, i8 %bound) {
+      %A = trunc nuw i32 %x to i8
+      %A2 = trunc i32 %y to i8
+      %c = icmp ult i8 %A, %bound
+      call void @llvm.assume(i1 %c)
+      %d = icmp ult i8 %A2, %bound
+      call void @llvm.assume(i1 %d)
+      %CtxI = add i32 %x, %y
+      ret void
+    }
+  )");
+  AssumptionCache AC(*F);
+  SimplifyQuery Q(M->getDataLayout(), /*DT=*/nullptr, &AC, CtxI);
+  KnownBits X(32), Y(32);
+  computeKnownBitsFromContext(F->getArg(0), X, Q);
+  computeKnownBitsFromContext(F->getArg(1), Y, Q);
+  EXPECT_EQ(X.countMinLeadingZeros(), 24u);
+  EXPECT_TRUE(Y.isUnknown());
+}
+
 TEST_F(ComputeKnownBitsTest, ComputeKnownBits) {
   parseAssembly(
       "define i32 @test(i32 %a, i32 %b) {\n"
