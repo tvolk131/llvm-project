@@ -846,25 +846,20 @@ static bool cmpExcludesZero(CmpInst::Predicate Pred, const Value *RHS) {
   if (Pred == ICmpInst::ICMP_NE)
     return match(RHS, m_Zero());
 
-  // All other predicates - rely on generic ConstantRange handling.
+  // The comparison excludes zero exactly when it is false for a zero LHS.
   const APInt *C;
-  auto Zero = APInt::getZero(RHS->getType()->getScalarSizeInBits());
-  if (match(RHS, m_APInt(C))) {
-    ConstantRange TrueValues = ConstantRange::makeExactICmpRegion(Pred, *C);
-    return !TrueValues.contains(Zero);
-  }
+  if (match(RHS, m_APInt(C)))
+    return !ICmpInst::compare(APInt::getZero(C->getBitWidth()), *C, Pred);
 
   auto *VC = dyn_cast<ConstantDataVector>(RHS);
   if (VC == nullptr)
     return false;
 
+  auto Zero = APInt::getZero(VC->getType()->getScalarSizeInBits());
   for (unsigned ElemIdx = 0, NElem = VC->getNumElements(); ElemIdx < NElem;
-       ++ElemIdx) {
-    ConstantRange TrueValues = ConstantRange::makeExactICmpRegion(
-        Pred, VC->getElementAsAPInt(ElemIdx));
-    if (TrueValues.contains(Zero))
+       ++ElemIdx)
+    if (ICmpInst::compare(Zero, VC->getElementAsAPInt(ElemIdx), Pred))
       return false;
-  }
   return true;
 }
 
