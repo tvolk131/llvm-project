@@ -8,6 +8,7 @@
 
 #include "LiveDebugValues.h"
 
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/CodeGen/LiveDebugValuesPass.h"
 #include "llvm/CodeGen/MachineDominators.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -141,6 +142,19 @@ bool LiveDebugValues::run(MachineFunction &MF,
 
   MachineDominatorTree *DomTree = nullptr;
   if (InstrRefBased) {
+    if (!MF.getFunction().getSubprogram())
+      return false;
+
+    // Avoid building a dominator tree when there are no variable locations to
+    // extend. InstrRef also sorts substitutions, which is visible in MIR.
+    if (MF.DebugValueSubstitutions.empty() &&
+        llvm::none_of(MF, [](const MachineBasicBlock &MBB) {
+          return llvm::any_of(MBB.instrs(), [](const MachineInstr &MI) {
+            return MI.isDebugValueLike() || MI.isDebugPHI();
+          });
+        }))
+      return false;
+
     DomTree = &MDT;
     MDT.recalculate(MF);
     TheImpl = &*InstrRefImpl;
