@@ -3839,18 +3839,24 @@ static Value *simplifyICmpWithDominatingAssume(CmpPredicate Predicate,
                                                Value *LHS, Value *RHS,
                                                const SimplifyQuery &Q) {
   // Gracefully handle instructions that have not been inserted yet.
-  if (!Q.AC || !Q.CtxI)
+  if (!Q.AC || !Q.CtxI || !Q.CtxI->getParent())
     return nullptr;
 
   for (Value *AssumeBaseOp : {LHS, RHS}) {
-    for (auto &AssumeVH : Q.AC->assumptionsFor(AssumeBaseOp)) {
-      if (!AssumeVH)
+    for (auto &Elem : Q.AC->assumptionsFor(AssumeBaseOp)) {
+      // Assumes with operand bundles have a constant true condition.
+      if (Elem.Index != AssumptionCache::ExprResultIdx || !Elem.Assume)
         continue;
 
-      CallInst *Assume = cast<CallInst>(AssumeVH);
+      auto *Assume = cast<AssumeInst>(Elem.Assume);
+      // Reject non-dominating blocks before trying to prove an implication.
+      // Within a block, defer the more expensive validity check until needed.
+      bool SameBlock = Assume->getParent() == Q.CtxI->getParent();
+      if (!SameBlock && !isValidAssumeForContext(Assume, Q))
+        continue;
       if (std::optional<bool> Imp = isImpliedCondition(
               Assume->getArgOperand(0), Predicate, LHS, RHS, Q.DL))
-        if (isValidAssumeForContext(Assume, Q))
+        if (!SameBlock || isValidAssumeForContext(Assume, Q))
           return ConstantInt::get(getCompareTy(LHS), *Imp);
     }
   }

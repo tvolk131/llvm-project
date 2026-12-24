@@ -119,3 +119,72 @@ define void @and(i32 %x, i32 %y, i32 %z) {
 
   ret void
 }
+
+define i1 @dominating_assume(i32 %x, i32 %y) {
+; CHECK-LABEL: @dominating_assume(
+; CHECK-NEXT:    [[C:%.*]] = icmp ugt i32 [[X:%.*]], [[Y:%.*]]
+; CHECK-NEXT:    call void @llvm.assume(i1 [[C]])
+; CHECK-NEXT:    br label [[NEXT:%.*]]
+; CHECK:       next:
+; CHECK-NEXT:    ret i1 true
+;
+  %c = icmp ugt i32 %x, %y
+  call void @llvm.assume(i1 %c)
+  br label %next
+
+next:
+  %cmp = icmp uge i32 %x, %y
+  ret i1 %cmp
+}
+
+define i1 @sibling_assume(i1 %cond, i32 %x, i32 %y) {
+; CHECK-LABEL: @sibling_assume(
+; CHECK-NEXT:    br i1 [[COND:%.*]], label [[LEFT:%.*]], label [[RIGHT:%.*]]
+; CHECK:       left:
+; CHECK-NEXT:    [[C:%.*]] = icmp ugt i32 [[X:%.*]], [[Y:%.*]]
+; CHECK-NEXT:    call void @llvm.assume(i1 [[C]])
+; CHECK-NEXT:    ret i1 false
+; CHECK:       right:
+; CHECK-NEXT:    [[CMP:%.*]] = icmp uge i32 [[X]], [[Y]]
+; CHECK-NEXT:    ret i1 [[CMP]]
+;
+  br i1 %cond, label %left, label %right
+
+left:
+  %c = icmp ugt i32 %x, %y
+  call void @llvm.assume(i1 %c)
+  ret i1 false
+
+right:
+  %cmp = icmp uge i32 %x, %y
+  ret i1 %cmp
+}
+
+define i1 @later_assume(i32 %x, i32 %y) {
+; CHECK-LABEL: @later_assume(
+; CHECK-NEXT:    [[CMP:%.*]] = icmp uge i32 [[X:%.*]], [[Y:%.*]]
+; CHECK-NEXT:    call void @use(i1 [[CMP]])
+; CHECK-NEXT:    [[C:%.*]] = icmp ugt i32 [[X]], [[Y]]
+; CHECK-NEXT:    call void @llvm.assume(i1 [[C]])
+; CHECK-NEXT:    ret i1 [[CMP]]
+;
+  %cmp = icmp uge i32 %x, %y
+  call void @use(i1 %cmp)
+  %c = icmp ugt i32 %x, %y
+  call void @llvm.assume(i1 %c)
+  ret i1 %cmp
+}
+
+define i1 @bundle_and_condition(ptr %p, ptr %q) {
+; CHECK-LABEL: @bundle_and_condition(
+; CHECK-NEXT:    call void @llvm.assume(i1 true) [ "nonnull"(ptr [[P:%.*]]) ]
+; CHECK-NEXT:    [[C:%.*]] = icmp ugt ptr [[P]], [[Q:%.*]]
+; CHECK-NEXT:    call void @llvm.assume(i1 [[C]])
+; CHECK-NEXT:    ret i1 true
+;
+  call void @llvm.assume(i1 true) [ "nonnull"(ptr %p) ]
+  %c = icmp ugt ptr %p, %q
+  call void @llvm.assume(i1 %c)
+  %cmp = icmp uge ptr %p, %q
+  ret i1 %cmp
+}
