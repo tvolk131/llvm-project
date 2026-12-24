@@ -909,8 +909,8 @@ void MDTuple::recalculateHash() {
 }
 
 void MDNode::dropAllReferences() {
-  for (unsigned I = 0, E = getNumOperands(); I != E; ++I)
-    setOperand(I, nullptr);
+  for (MDOperand &Op : mutable_operands())
+    Op.reset();
   if (Context.hasReplaceableUses()) {
     Context.getReplaceableUses()->resolveAllUses(/* ResolveUsers */ false);
     (void)Context.takeReplaceableUses();
